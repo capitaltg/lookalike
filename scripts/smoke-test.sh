@@ -15,4 +15,10 @@ venv/bin/lookalike --help > /dev/null
 venv/bin/lookalike anonymize "$example" out.csv --report report.json
 venv/bin/lookalike verify "$example" out.csv
 test "$(wc -l < out.csv)" -eq "$(wc -l < "$example")"
+# a compressed file inside an archive, read and written without unpacking
+mkdir bundle && gzip -c "$example" > bundle/customers.csv.gz && echo notes > bundle/README.txt
+(cd bundle && COPYFILE_DISABLE=1 tar cf ../bundle.tar customers.csv.gz README.txt)
+venv/bin/lookalike anonymize bundle.tar out.tar --copy README.txt
+venv/bin/lookalike verify bundle.tar out.tar --copy README.txt
+test "$(tar xOf out.tar customers.csv.gz | gzip -dc | wc -l)" -eq "$(wc -l < "$example")"
 echo "smoke test passed: $(basename "$wheel")"

@@ -1,6 +1,6 @@
 [project]
 name = "lookalike"
-version = "0.1.3"
+version = "0.2.0"
 description = "Anonymize structured data files with random fake values while preserving schema, types and uniqueness cardinality."
 dynamic = ["readme"]
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ Repository = "https://github.com/capitaltg/lookalike"
 
 [project.optional-dependencies]
 parquet = ["pyarrow>=14"]
+aws = ["boto3>=1.26"]
 
 [project.scripts]
 lookalike = "lookalike.cli:main"

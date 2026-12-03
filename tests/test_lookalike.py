@@ -189,9 +189,9 @@ def test_verify_catches_problems(tmp_path):
 def test_failed_verification_writes_nothing(tmp_path, monkeypatch):
     src, dst = tmp_path / "in.csv", tmp_path / "out.csv"
     make_csv(src, n=20)
-    import lookalike.cli as cli
+    import lookalike.layers as layers
 
-    monkeypatch.setattr(cli, "anonymize", lambda recs, opts: (recs, make_plans(recs, opts), None))
+    monkeypatch.setattr(layers, "anonymize", lambda recs, opts: (recs, make_plans(recs, opts), None))
     assert main(["anonymize", str(src), str(dst)]) == 2
     assert not dst.exists() and not list(tmp_path.glob("*.unverified"))
 

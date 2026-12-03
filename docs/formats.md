@@ -11,6 +11,11 @@ missing or misleading.
 | JSON Lines | `.jsonl`, `.ndjson` |
 | Parquet | `.parquet`, `.pq` |
 
+A file in any of these formats may also be compressed (`.gz`, `.bz2`, `.xz`),
+encrypted (`.gpg`, `.pgp`, `.asc`), or sit inside a `.zip` or `.tar` archive
+or a directory. See
+[Compressed, encrypted and archived files](archives-and-encryption.md).
+
 The whole file is loaded into memory, so it needs to fit comfortably in RAM.
 As a guide, a 200,000-row, five-column CSV takes about 20 seconds.
 
@@ -20,7 +25,7 @@ As a guide, a 200,000-row, five-column CSV takes about 20 seconds.
 - The delimiter is detected among comma, tab, semicolon and pipe. `.tsv` and
   `.tab` are always tab. Override with `--delimiter`.
 - Files are read as UTF-8 (with or without a byte-order mark) and written as
-  UTF-8.
+  UTF-8 with `\n` line endings.
 - Every cell is text, so types are detected from the values. Formatting such
   as leading zeros (`00123`) and decimals (`5.00`) is kept.
 - Rows shorter than the header are kept as they are. A row longer than the

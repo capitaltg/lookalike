@@ -8,6 +8,8 @@
     employee_no = 'regex:EMP\\d{6}'
 
 A profile holds option values only (column names, types, flags), never data.
+Passphrases and keys are stored as references (``env:VAR``, ``aws-sm:NAME``, ...),
+never as the secret itself.
 """
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from . import secretref
+
 try:
     import tomllib
 except ImportError:  # Python 3.10
@@ -27,9 +31,10 @@ except ImportError:  # Python 3.10
 LOCAL_NAME = "lookalike.toml"
 ENV_VAR = "LOOKALIKE_CONFIG"
 
-LIST_KEYS = ("keep", "drop", "null_values")
+LIST_KEYS = ("keep", "drop", "null_values", "copy", "skip")
 BOOL_KEYS = ("no_null_tokens", "preserve_order", "shuffle_rows")
-STR_KEYS = ("format", "delimiter", "locale")
+SECRET_KEYS = ("passphrase", "key", "encrypt_passphrase", "encrypt_key")
+STR_KEYS = ("format", "delimiter", "locale") + SECRET_KEYS
 KEYS = LIST_KEYS + BOOL_KEYS + STR_KEYS + ("types",)
 
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
@@ -79,6 +84,9 @@ def _validate(prof: dict, where: str) -> None:
             want = "a list of strings"
         elif k in BOOL_KEYS:
             ok, want = isinstance(v, bool), "true or false"
+        elif k in SECRET_KEYS:
+            ok = secretref.valid(v)
+            want = "a reference to the secret (env:VAR, file:PATH, cmd:COMMAND, aws-sm:NAME or conjur:ID), not the secret"
         elif k in STR_KEYS:
             ok, want = isinstance(v, str), "a string"
         else:

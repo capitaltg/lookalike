@@ -47,6 +47,8 @@ For Parquet files, install with the extra:
 pip install "lookalike[parquet]"
 ```
 
+Encrypted files need the `gpg` program (GnuPG 2.2 or newer).
+
 ## Use
 
 ```
@@ -82,6 +84,17 @@ lookalike profile save customers --drop ssn --type col7=name
 lookalike anonymize in.csv out.csv --profile customers
 ```
 
+Compressed and encrypted files, archives and whole directories are read as
+they are; the file name says how. A passphrase is named by where it lives
+(`env:VAR`, `aws-sm:NAME`, `conjur:ID`, ...), never typed. See
+[Compressed, encrypted and archived files](docs/archives-and-encryption.md):
+
+```
+lookalike anonymize orders.csv.gz.gpg safe.csv.gz --passphrase env:GPG_PASS
+lookalike anonymize export.zip safe.zip --copy README.txt     # README.txt is passed through as is
+lookalike anonymize exports/ safe-exports/                     # every data file under a directory
+```
+
 Exit code `0` means the output was written and passed every check.
 
 ## Before you share the output
@@ -104,6 +117,7 @@ anything.
 | [Privacy guarantees](docs/privacy.md) | What is protected, what stays visible, known limits |
 | [Verification](docs/verification.md) | The checks that run and the fields of the report |
 | [File formats](docs/formats.md) | CSV, JSON, JSON Lines and Parquet specifics |
+| [Compressed, encrypted and archived files](docs/archives-and-encryption.md) | `.gz`, `.gpg`, `.zip`, `.tar` and directories; naming passphrases and keys |
 | [Python API](docs/python-api.md) | Using `lookalike` from code |
 
 ## Development
