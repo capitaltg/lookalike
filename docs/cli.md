@@ -14,13 +14,18 @@ lookalike profile list
 
 Prints one line per column: detected type, date format if any, whether it
 will be anonymized or kept, and how many non-null and distinct values it has.
-No data values are printed. Use it to decide which options you need.
+No data values are printed. Use it to decide which options you need. For an
+archive or directory it prints one table per data file and flags the files
+that need `--copy` or `--skip`.
 
 ### `anonymize`
 
 Writes an anonymized copy of `INPUT` to `OUTPUT`, in the same format. The
 output is verified before it is given its final name; if verification fails,
 no output file is written. `OUTPUT` must not be the input file.
+
+`INPUT` may also be compressed, encrypted, an archive or a directory; see
+[Compressed, encrypted and archived files](archives-and-encryption.md).
 
 ### `verify`
 
@@ -44,6 +49,11 @@ Save a set of options under a name, and show what is saved. See
 | `--no-null-tokens` | Treat only empty cells as blanks. `NA`, `NULL` and similar are anonymized like any other value. |
 | `--format FORMAT` | `csv`, `json`, `jsonl` or `parquet`, when the file extension is not enough. |
 | `--delimiter CHAR` | CSV delimiter, when auto-detection picks the wrong one. |
+| `--passphrase REF` | Where to find the passphrase of an encrypted input, e.g. `env:GPG_PASS`. Never the passphrase itself. See [Encrypted input](archives-and-encryption.md#encrypted-input). |
+| `--key REF` | Where to find the private key of an encrypted input. Default: your own gpg keyring. |
+| `--copy PATTERN` | In an archive or directory, pass matching files through unchanged. Repeatable. See [Files that are not data](archives-and-encryption.md#files-that-are-not-data). |
+| `--skip PATTERN` | In an archive or directory, leave matching files out. Repeatable. |
+| `--max-size MIB` | How much a file, plus everything it expands to when decompressed and unpacked, may take, in MiB. Default 1024. |
 | `--profile NAME` | Start from the options saved under `[NAME]` in the config file. See [Profiles](#profiles). |
 | `--config FILE` | Read profiles from this file instead of the default one. |
 
@@ -59,6 +69,8 @@ By default these strings count as blanks: `NULL`, `null`, `None`, `N/A`,
 | `--preserve-order` | Numeric and date columns keep their sort order: the smallest original becomes the smallest fake, and so on. Reveals rank; off by default. |
 | `--locale LOCALE` | Language/region for fake names and addresses, e.g. `en_GB`, `de_DE`. Default `en_US`. |
 | `--seed N` | Produce the same output every run. For tests only; without it the operating system's secure random source is used. |
+| `--encrypt-passphrase REF` | Encrypt the output with this passphrase; the output name must end in `.gpg`. It must not be the input's passphrase. See [Encrypting the output](archives-and-encryption.md#encrypting-the-output). |
+| `--encrypt-key REF` | Encrypt the output to this public key instead. It must not be the input's key. |
 
 ## Options for `verify`
 
@@ -66,6 +78,7 @@ By default these strings count as blanks: `NULL`, `null`, `None`, `N/A`,
 |---|---|
 | `--unordered` | The output was written with `--shuffle-rows`. Only per-column totals can be compared in this mode. |
 | `--report FILE` | Save the results as JSON. |
+| `--encrypt-passphrase REF`, `--encrypt-key REF` | The output was encrypted with these; needed to read it. |
 
 ## Profiles
 
@@ -117,6 +130,10 @@ to change or remove one, edit the file.
 | `locale` | `--locale` | string |
 | `preserve_order` | `--preserve-order` | `true` or `false` |
 | `shuffle_rows` | `--shuffle-rows` | `true` or `false` |
+| `copy` | `--copy` | list of patterns |
+| `skip` | `--skip` | list of patterns |
+| `passphrase`, `key` | `--passphrase`, `--key` | a reference such as `"env:GPG_PASS"`, never the secret |
+| `encrypt_passphrase`, `encrypt_key` | `--encrypt-passphrase`, `--encrypt-key` | a reference |
 
 Notes on writing the file by hand:
 
@@ -124,7 +141,7 @@ Notes on writing the file by hand:
   `-` and `_` in it: `"orders[].ref" = "uuid"`.
 - Write regex patterns in single quotes, so backslashes are taken as they
   are: `'regex:EMP\d{6}'`.
-- `--seed` and `--report` cannot be saved.
+- `--seed`, `--report` and `--max-size` cannot be saved.
 
 **Where the file lives.** The first of these is used; files are not combined:
 
@@ -140,10 +157,11 @@ uses the same options.
 **Adding flags to a profile.** Flags on the command line go on top of the
 profile:
 
-- `--keep`, `--drop` and `--type` are added to the profile's. If a `--type`
+- `--keep`, `--drop`, `--copy`, `--skip` and `--type` are added to the profile's. If a `--type`
   on the command line and one in the profile cover the same column, the
   command line wins, even when the profile's uses a wildcard.
-- `--format`, `--delimiter` and `--locale` replace the profile's value.
+- `--format`, `--delimiter`, `--locale`, `--passphrase`, `--key` and the
+  `--encrypt-...` options replace the profile's value.
 - `--null-value` or `--no-null-tokens` replaces whatever the profile says
   about nulls.
 - A switch the profile turns on (`shuffle_rows`, `preserve_order`) cannot be
@@ -175,7 +193,7 @@ header, the second is called `name#2`; a blank header is called `column_N`.
 | Code | Meaning |
 |---|---|
 | `0` | Success. For `anonymize`, the output was written and verified. |
-| `1` | Could not run: unreadable file, unknown format, bad option value. |
+| `1` | Could not run: unreadable file, unknown format, bad option value, a secret that could not be fetched, a file in an archive that needs `--copy` or `--skip`. Nothing was written. |
 | `2` | Verification failed (no output written), or the command line was invalid. |
 
 ## Recipes
@@ -211,6 +229,21 @@ Hide the row order and check the result later:
 ```
 lookalike anonymize in.jsonl out.jsonl --shuffle-rows
 lookalike verify    in.jsonl out.jsonl --unordered
+```
+
+A gzip-compressed, encrypted export, with the passphrase in AWS Secrets
+Manager:
+
+```
+lookalike anonymize export.csv.gz.gpg safe.csv.gz --passphrase aws-sm:team/gpg#passphrase
+```
+
+A zip of data files plus a README, sent on encrypted with a different
+passphrase:
+
+```
+lookalike anonymize export.zip.gpg safe.zip.gpg --copy README.txt \
+    --passphrase env:GPG_PASS --encrypt-passphrase env:SHARE_PASS
 ```
 
 Semicolon-separated file with a `.txt` extension:

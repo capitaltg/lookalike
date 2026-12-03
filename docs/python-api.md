@@ -27,6 +27,33 @@ Unlike the command line, this checks the records in memory rather than the
 file re-read from disk, and `save` is your call to make. Do not skip
 `verify`.
 
+## Compressed, encrypted and archived files
+
+`load` and `save` handle plain files. For anything described in
+[Compressed, encrypted and archived files](archives-and-encryption.md), use
+the functions the command line uses. They verify every file before writing,
+check the output read back from disk, and leave nothing behind unless it
+passes:
+
+```python
+from lookalike import Options
+from lookalike.layers import Access, anonymize_path, verify_paths
+
+access = Access(passphrase="env:GPG_PASS", copy=["README.txt"])
+report = anonymize_path("export.zip.gpg", "safe.zip", Options(drop=["ssn"]), access)
+if not report["passed"]:
+    raise SystemExit("nothing was written")
+```
+
+`Access` holds the fields `passphrase`, `key`, `encrypt_passphrase`,
+`encrypt_key` (all references such as `env:VAR`, never the secret), `copy`,
+`skip` and `max_bytes`. `verify_paths(original, anonymized, opts, access)`
+re-checks a copy later; `inspect_path(path, opts, access)` returns the column
+plans of every data file.
+
+To work on bytes you already hold, `lookalike.io.loads(data, fmt)` and
+`dumps(dataset, records, dropped)` are `load` and `save` without the file.
+
 ## Records already in memory
 
 `anonymize` takes any list of dicts, lists and scalars; no file is needed.

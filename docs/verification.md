@@ -7,9 +7,19 @@ by anyone who holds both.
 
 ## When it runs
 
-- **Automatically, in `anonymize`.** The output is written to
-  `OUTPUT.unverified`, read back from disk, and checked. Only a passing file
-  is renamed to `OUTPUT`. A failing one is deleted and the exit code is `2`.
+- **Automatically, in `anonymize`, twice.** First, the exact bytes of each
+  anonymized file are parsed again and checked against the original, in
+  memory. If a file fails, nothing is written, not even temporarily, and the
+  exit code is `2`. Then the output is written under a temporary name ending
+  in `.unverified`, read back from disk, and taken apart the way a recipient
+  would: decompressed and opened member by member. Every member must be
+  there, with exactly the content that was verified, and nothing else. Only
+  then is the output given its name.
+
+  Output encrypted with a passphrase is decrypted for the read-back. Output
+  encrypted to a public key cannot be (there is no private key), so the
+  bytes on disk are matched against the encrypted data that was produced
+  from the verified content.
 - **On demand, with `verify`.**
 
   ```
@@ -104,6 +114,21 @@ Example:
   "issues": []
 }
 ```
+
+### Archives and directories
+
+When the input holds several data files, the top level has `passed`,
+`records` (the total), `issues`, `warnings`, and:
+
+| Field | Meaning |
+|---|---|
+| `files` | One report per data file, keyed by its path in the input, each with the fields described above |
+| `copied` | Files passed through unchanged (`--copy`) |
+| `skipped` | Files left out (`--skip`) |
+
+`passed` is `true` only if every file passed. The report of an `anonymize`
+run also has `output_encryption`: `none`, `passphrase` or `public key`. It
+never contains a passphrase, a key or a reference to one.
 
 ## Shuffled rows
 

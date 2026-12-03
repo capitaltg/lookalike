@@ -5,16 +5,25 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import sys
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
 from . import __version__ as _  # noqa: F401
-from . import config, detect
-from .core import DEFAULT_NULLS, Options, anonymize, make_plans, null_test, selector
-from .io import FORMATS, load, save
-from .verify import verify
+from . import config, detect, secretref
+from .core import DEFAULT_NULLS, Options, make_plans
+from .io import FORMATS
+from .layers import DEFAULT_MAX_BYTES, Access, anonymize_path, inspect_path, stage_file, verify_paths
+
+SECRETS = {  # setting -> option
+    "passphrase": "--passphrase",
+    "key": "--key",
+    "encrypt_passphrase": "--encrypt-passphrase",
+    "encrypt_key": "--encrypt-key",
+}
+_REF = "a reference, never the secret itself: env:VAR, file:PATH, cmd:COMMAND, aws-sm:NAME#field or conjur:ID"
 
 
 def _common(p: argparse.ArgumentParser) -> None:
@@ -31,6 +40,19 @@ def _common(p: argparse.ArgumentParser) -> None:
                    help=f"string treated as null and left as is (repeatable; default: {', '.join(DEFAULT_NULLS)})")
     p.add_argument("--no-null-tokens", action="store_true",
                    help="treat only empty cells as null; NA, NULL etc. are anonymized like any value")
+    p.add_argument("--passphrase", metavar="REF",
+                   help=f"passphrase that opens an encrypted input (.gpg, .pgp, .asc) or unlocks --key; {_REF}")
+    p.add_argument("--key", metavar="REF",
+                   help="private key that opens an encrypted input, used from a temporary keyring "
+                   "(default: your own gpg keyring); a reference like --passphrase")
+    p.add_argument("--copy", action="append", default=[], metavar="PATTERN",
+                   help="inside an archive or directory, pass files matching this glob through unchanged "
+                   "(repeatable; without it a file that is not data stops the run)")
+    p.add_argument("--skip", action="append", default=[], metavar="PATTERN",
+                   help="inside an archive or directory, leave files matching this glob out (repeatable)")
+    p.add_argument("--max-size", type=int, metavar="MIB",
+                   help="how much, in MiB, a file plus everything it expands to when decompressed and unpacked may take "
+                   f"(default {DEFAULT_MAX_BYTES >> 20})")
     p.add_argument("--config", metavar="FILE",
                    help=f"config file holding profiles (default: ${config.ENV_VAR}, ./{config.LOCAL_NAME}, "
                    "then ~/.config/lookalike/config.toml)")
@@ -40,6 +62,14 @@ def _run_options(p: argparse.ArgumentParser) -> None:
     p.add_argument("--profile", metavar="NAME",
                    help="start from the options saved under [NAME] in the config file; "
                    "options given on the command line are added on top")
+
+
+def _encrypt_options(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--encrypt-passphrase", metavar="REF",
+                   help="encrypt the output with this passphrase (output is unencrypted by default); "
+                   "a reference like --passphrase, and it must not be the input's passphrase")
+    p.add_argument("--encrypt-key", metavar="REF",
+                   help="encrypt the output to this public key instead; it must not be the input's key")
 
 
 def _anonymize_options(p: argparse.ArgumentParser) -> None:
@@ -70,6 +100,13 @@ def _cli_settings(a: argparse.Namespace) -> dict:
         s["keep"] = list(a.keep)
     if a.drop:
         s["drop"] = list(a.drop)
+    for k in ("copy", "skip"):
+        if getattr(a, k):
+            s[k] = list(getattr(a, k))
+    for k, option in SECRETS.items():
+        if getattr(a, k, None):
+            secretref.check(getattr(a, k), option)
+            s[k] = getattr(a, k)
     if a.no_null_tokens:
         s["no_null_tokens"] = True
     elif a.nulls:
@@ -102,7 +139,7 @@ def _resolve(a: argparse.Namespace) -> dict:
         s.pop("no_null_tokens", None)
         s.pop("null_values", None)
     for k, v in cli.items():
-        if k in ("keep", "drop"):
+        if k in ("keep", "drop", "copy", "skip"):
             s[k] = list(s.get(k, [])) + v
         elif k == "types":
             # Command line entries go first: the first matching selector decides a
@@ -129,28 +166,53 @@ def _options(a: argparse.Namespace) -> Options:
     )
 
 
-def _kept_names(ds, dropped) -> list[str] | None:
-    """Internal CSV column names that survive --drop (None for other formats)."""
-    if ds.fmt != "csv":
-        return None
-    return [n for n in ds.meta["names"] if not dropped(n)]
-
-
-def _header_issues(orig, written, dropped) -> list[str]:
-    """CSV header text must survive unchanged (minus dropped columns)."""
-    if orig.fmt != "csv":
-        return []
-    want = [h for h, n in zip(orig.meta["header"], orig.meta["names"]) if not dropped(n)]
-    return [] if written.meta["header"] == want else ["CSV header differs from the original"]
+def _access(a: argparse.Namespace) -> Access:
+    s = a.settings
+    size = getattr(a, "max_size", None)
+    if size is not None and size < 1:
+        raise ValueError("--max-size must be at least 1 (MiB)")
+    return Access(
+        **{k: s.get(k) for k in SECRETS},
+        copy=s.get("copy", []),
+        skip=s.get("skip", []),
+        max_bytes=size << 20 if size else DEFAULT_MAX_BYTES,
+    )
 
 
 def _check_report_path(report: str | None, *others: Path) -> None:
+    """The report must not land on, or inside, the input or output, and must be
+    writable: finding that out after the output was published would be too late."""
     if not report:
         return
     rp = Path(report)
     for o in others:
         if rp.resolve() == o.resolve() or (rp.exists() and o.exists() and os.path.samefile(rp, o)):
             raise ValueError("--report must not point at the input or output file")
+        if o.resolve() in rp.resolve().parents and (o.is_dir() or not o.exists()):
+            raise ValueError("--report must not be inside the input or output directory")
+    folder = rp.resolve().parent
+    if rp.is_dir() or not folder.is_dir() or not os.access(rp if rp.exists() else folder, os.W_OK):
+        raise ValueError(f"--report: cannot write {report}")
+
+
+def _write_report(path: str, report: dict) -> None:
+    text = json.dumps(report, indent=2) + "\n"
+    p = Path(path)
+    if p.is_symlink() or (p.exists() and not p.is_file()):  # a link the user set up, or a device such as /dev/stdout
+        p.write_text(text, encoding="utf-8")
+        return
+    # A new file takes the name. Writing into an existing one would also change
+    # whatever else is hard-linked to it, which could be the original.
+    fd, tmp = stage_file(p)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        if p.exists():
+            os.chmod(tmp, stat.S_IMODE(p.stat().st_mode))
+        os.replace(tmp, p)
+    finally:
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
 
 
 def _table(rows: list[list[str]]) -> str:
@@ -159,59 +221,53 @@ def _table(rows: list[list[str]]) -> str:
 
 
 def _summary(report: dict) -> str:
-    rows = [["column", "type", "action", "cells", "distinct in", "distinct out", "check"]]
-    for path, c in report["columns"].items():
-        rows.append([
-            path, c["type"], c["action"], str(c["cells"]),
-            str(c["distinct_in"]), str(c["distinct_out"]), "ok" if c["passed"] else "FAIL",
-        ])  # fmt: skip
-    out = [_table(rows), ""]
+    out = []
+    files = report.get("files")
+    for name, rep in ({"": report} if files is None else files).items():
+        rows = [["column", "type", "action", "cells", "distinct in", "distinct out", "check"]]
+        for path, c in rep["columns"].items():
+            rows.append([
+                path, c["type"], c["action"], str(c["cells"]),
+                str(c["distinct_in"]), str(c["distinct_out"]), "ok" if c["passed"] else "FAIL",
+            ])  # fmt: skip
+        out += ([f"== {name} =="] if name else []) + [_table(rows), ""]
+        if files is not None:  # a single file's own warnings and issues are the report's, printed below
+            out += [f"warning: {name}: {w}" for w in rep["warnings"]]
+            out += [f"FAILED: {name}: {i}" for i in rep["issues"][:50]]
+            if len(rep["issues"]) > 50:
+                out.append(f"... and {len(rep['issues']) - 50} more issues in {name}")
     out += [f"warning: {w}" for w in report["warnings"]]
     out += [f"FAILED: {i}" for i in report["issues"][:50]]
     if len(report["issues"]) > 50:
         out.append(f"... and {len(report['issues']) - 50} more issues")
-    out.append(f"verification: {'PASSED' if report['passed'] else 'FAILED'} ({report['records']} records)")
+    count = f"{report['records']} records" + ("" if files is None else f" in {len(files)} file{'s' * (len(files) != 1)}")
+    out.append(f"verification: {'PASSED' if report['passed'] else 'FAILED'} ({count})")
     return "\n".join(out)
 
 
 def cmd_inspect(a: argparse.Namespace) -> int:
-    opts = _options(a)
-    ds = load(a.input, a.format, a.delimiter)
-    plans = make_plans(ds.records, opts)
-    rows = [["column", "type", "format", "action", "non-null", "distinct"]]
-    for p in plans.values():
-        rows.append([p.path, p.type, p.fmt or "", p.action, str(p.values), str(p.distinct)])
-    print(_table(rows))
+    found = inspect_path(a.input, _options(a), _access(a), a.format, a.delimiter)
+    for name, plans in found:
+        if len(found) > 1 or isinstance(plans, str):
+            print(f"== {name} ==")
+        if isinstance(plans, str):
+            print(plans + "\n")
+            continue
+        rows = [["column", "type", "format", "action", "non-null", "distinct"]]
+        for p in plans.values():
+            rows.append([p.path, p.type, p.fmt or "", p.action, str(p.values), str(p.distinct)])
+        print(_table(rows) + ("\n" if len(found) > 1 else ""))
     return 0
 
 
 def cmd_anonymize(a: argparse.Namespace) -> int:
-    opts = _options(a)
+    opts, access = _options(a), _access(a)
     src, dst = Path(a.input), Path(a.output)
     if dst.exists() and src.resolve() == dst.resolve():
         raise ValueError("output must not be the input file")
     _check_report_path(a.report, src, dst)
-    ds = load(src, a.format, a.delimiter)
-    opts.int_limits = ds.meta.get("int_limits", {})
-    records, plans, order = anonymize(ds.records, opts)
-    dropped = selector(opts.drop)
-
-    # Write to a temporary file, read it back from disk and verify *that*
-    # before it is allowed to take the output name.
-    tmp = dst.with_name(dst.name + ".unverified")
-    try:
-        save(ds, records, tmp, dropped)
-        written = load(tmp, ds.fmt, ds.meta.get("delimiter"), _kept_names(ds, dropped))
-        report = verify(
-            ds.records, written.records, plans, null_test(opts.null_values), dropped, order,
-            extra_issues=_header_issues(ds, written, dropped),
-        )  # fmt: skip
-        if report["passed"]:
-            os.replace(tmp, dst)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-
+    # Nothing takes the output name unless it was read back from disk and verified.
+    result = anonymize_path(src, dst, opts, access, a.format, a.delimiter)
     report = {
         "tool": "lookalike",
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
@@ -219,14 +275,15 @@ def cmd_anonymize(a: argparse.Namespace) -> int:
         "output": dst.name,
         "randomness": "seeded PRNG (reproducible; testing only)" if opts.seed is not None else "operating system CSPRNG",
         **({"profile": a.profile} if a.profile else {}),
-        "options": {k: v for k, v in asdict(opts).items() if k not in ("seed", "int_limits")},
-        "rows_shuffled": order is not None,
-        **report,
+        "options": {
+            **{k: v for k, v in asdict(opts).items() if k not in ("seed", "int_limits")},
+            **{k: v for k, v in (("copy", access.copy), ("skip", access.skip)) if v},
+        },
+        "output_encryption": "passphrase" if access.encrypt_passphrase else "public key" if access.encrypt_key else "none",
+        **result,
     }
     if a.report:
-        with open(a.report, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-            f.write("\n")
+        _write_report(a.report, report)
     print(_summary(report), file=sys.stderr)
     if not report["passed"]:
         print("no output was written because verification failed", file=sys.stderr)
@@ -237,21 +294,12 @@ def cmd_anonymize(a: argparse.Namespace) -> int:
 def cmd_verify(a: argparse.Namespace) -> int:
     opts = _options(a)
     _check_report_path(a.report, Path(a.original), Path(a.anonymized))
-    orig = load(a.original, a.format, a.delimiter)
-    anon = load(
-        a.anonymized, a.format or orig.fmt, a.delimiter or orig.meta.get("delimiter"),
-        _kept_names(orig, selector(opts.drop)),
-    )  # fmt: skip
-    plans = make_plans(orig.records, opts)
-    report = verify(
-        orig.records, anon.records, plans, null_test(opts.null_values),
-        selector(opts.drop), aligned=not (a.unordered or a.settings.get("shuffle_rows", False)),
-        extra_issues=_header_issues(orig, anon, selector(opts.drop)),
+    report = verify_paths(
+        a.original, a.anonymized, opts, _access(a), a.format, a.delimiter,
+        aligned=not (a.unordered or a.settings.get("shuffle_rows", False)),
     )  # fmt: skip
     if a.report:
-        with open(a.report, "w", encoding="utf-8") as f:
-            json.dump(report, f, indent=2)
-            f.write("\n")
+        _write_report(a.report, report)
     print(_summary(report), file=sys.stderr)
     return 0 if report["passed"] else 2
 
@@ -284,12 +332,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("anonymize", help="write an anonymized copy of a file and verify it")
+    p = sub.add_parser("anonymize", help="write an anonymized copy of a file, archive or directory and verify it",
+                       description="INPUT may be a data file, compressed (.gz .bz2 .xz) and/or encrypted "
+                       "(.gpg .pgp .asc) in any order, a .zip or .tar archive of such files, or a directory. "
+                       "Its name says how it is read: orders.csv.gz.gpg is decrypted, then decompressed.")
     p.add_argument("input")
     p.add_argument("output")
     _common(p)
     _run_options(p)
     _anonymize_options(p)
+    _encrypt_options(p)
     p.add_argument("--report", metavar="FILE", help="write the verification report (JSON, no data values)")
     p.add_argument("--seed", type=int, help="seed the generator for reproducible output (testing only)")
     p.set_defaults(func=cmd_anonymize)
@@ -306,6 +358,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("anonymized")
     _common(p)
     _run_options(p)
+    _encrypt_options(p)
     p.add_argument("--unordered", action="store_true", help="the output was written with --shuffle-rows")
     p.add_argument("--report", metavar="FILE", help="write the verification report as JSON")
     p.set_defaults(func=cmd_verify)
@@ -318,6 +371,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("name", metavar="NAME")
     _common(p)
     _anonymize_options(p)
+    _encrypt_options(p)
     p.set_defaults(func=cmd_profile_save)
     p = psub.add_parser("list", help="print the config file in use and its profiles")
     p.add_argument("--config", metavar="FILE", help="config file to read")

@@ -101,5 +101,9 @@ Anyone holding the output can see:
   generated name. Neither is connected to your data.
 - **Not preserved across columns or files.** The same ID appearing in two
   columns, or in two files, gets two unrelated fakes.
+- **File names.** The names of files inside an archive or directory are kept.
+  A name such as `john_smith.csv` is yours to change.
+- **`--copy`.** A copied file is put in the output without being opened. That
+  is your decision and is listed as a warning.
 - **This is not k-anonymity or differential privacy.** If you need a formal
   guarantee of that kind, this tool alone does not provide it.
