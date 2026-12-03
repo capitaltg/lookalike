@@ -420,7 +420,7 @@ def test_second_review_findings_without_gpg(tmp_path, capsys, monkeypatch):
 
 
 def test_gpg_errors_never_repeat_what_gpg_printed(tmp_path):
-    from lookalike.gpg import Gpg, GpgError, _Result
+    from lookalike.gpg import Gpg, GpgError, _Result, path_for
 
     r = _Result(2, b"", [["ERROR", "pkdecrypt_failed", "67108875"], ["FAILURE", "gpg-exit", "33554433"]],
                 "gpg: invalid armor header: SECRET LINE OF DATA")  # fmt: skip
@@ -428,8 +428,22 @@ def test_gpg_errors_never_repeat_what_gpg_printed(tmp_path):
     assert _Result(2, b"", [["ERROR", "symkey_decrypt.maybe_error", "11_BAD_PASSPHRASE"]], "").codes() == [
         ("symkey_decrypt.maybe_error", 11)
     ]
+    # GnuPG 2.4 exits 2 after opening a message that also has a hidden recipient (transcript from 2.4.4):
+    # accepted; the same exit with any other error reported, without a hidden recipient, or with part
+    # of the plaintext missing, is not.
+    ok = [["ENC_TO", "4127ADA71898A9AD", "18", "0"], ["ENC_TO", "0000000000000000", "18", "0"],
+          ["DECRYPTION_KEY", "29" * 20, "08" * 20, "-"], ["NO_SECKEY", "0000000000000000"], ["BEGIN_DECRYPTION"],
+          ["PLAINTEXT_LENGTH", "8"], ["DECRYPTION_OKAY"], ["GOODMDC"], ["FAILURE", "gpg-exit", "33554433"]]  # fmt: skip
+    assert Gpg._opened(_Result(2, b"a,b\n1,2\n", ok, ""))
+    assert Gpg._opened(_Result(0, b"a,b\n1,2\n", ok[:-1], ""))
+    assert not Gpg._opened(_Result(2, b"a,b\n1,2\n", ok[:1] + ok[2:], ""))
+    assert not Gpg._opened(_Result(2, b"a,b\n1,2\n", ok + [["ERROR", "proc_pkt.plaintext", "33554433"]], ""))
+    assert not Gpg._opened(_Result(2, b"a,b\n", ok, ""))
+    assert not Gpg._opened(_Result(0, b"a,b\n1,2\n", ok[:-1], "", fed=False))
+    assert not Gpg._opened(_Result(0, b"a,b\n1,2\n", [x for x in ok[:-1] if x != ["GOODMDC"]], ""))
     if os.name != "posix":
         return
+    assert path_for("/usr/bin/gpg", tmp_path) == str(tmp_path)
     # A stand-in gpg that reads one byte, prints something and reports success:
     # output from a run that did not take all of its input is not accepted.
     fake = tmp_path / "gpg"
@@ -640,12 +654,19 @@ def test_conjur_rest_reference(tmp_path, monkeypatch):
 # encryption (needs the gpg program)
 
 GPG = shutil.which("gpg") or shutil.which("gpg2")
+
+
+def gp(p) -> str:
+    """A path the way the gpg program wants it (Git for Windows' gpg takes /c/... paths)."""
+    from lookalike.gpg import path_for
+
+    return path_for(GPG, p)
 IN_PW, OUT_PW, KEY_PW = "input passphrase", "output passphrase", "key passphrase"
 
 
 def gpg_run(home, *args, stdin: bytes = b"") -> bytes:
     r = subprocess.run(
-        [GPG, "--homedir", str(home), "--batch", "--no-tty", "--yes", "--pinentry-mode", "loopback", *args],
+        [GPG, "--homedir", gp(home), "--batch", "--no-tty", "--yes", "--pinentry-mode", "loopback", *args],
         input=stdin, capture_output=True,
     )  # fmt: skip
     assert r.returncode == 0, r.stderr.decode(errors="replace")
@@ -686,7 +707,7 @@ def keys():
         conf = shutil.which("gpgconf")
         for h in homes.values():
             if conf:
-                subprocess.run([conf, "--homedir", str(h), "--kill", "all"], capture_output=True)
+                subprocess.run([conf, "--homedir", gp(h), "--kill", "all"], capture_output=True)
             shutil.rmtree(h, ignore_errors=True)
 
 
@@ -695,7 +716,7 @@ def crypt(keys, tmp_path, monkeypatch):
     """Secrets reachable by reference, an empty personal keyring, and a record of what gpg was handed."""
     from lookalike.gpg import Gpg
 
-    monkeypatch.setenv("GNUPGHOME", str(keys["homes"]["empty"]))
+    monkeypatch.setenv("GNUPGHOME", gp(keys["homes"]["empty"]))
     monkeypatch.setenv("IN_PW", IN_PW)
     monkeypatch.setenv("OUT_PW", OUT_PW)
     monkeypatch.setenv("KEY_PW", KEY_PW)
@@ -730,7 +751,7 @@ def symmetric(keys, data: bytes, pw: str = IN_PW, *extra) -> bytes:
     try:
         (d / "plain").write_bytes(data)
         return gpg_run(keys["homes"]["out"], "--passphrase-fd", "0", *extra, "--symmetric", "--output", "-",
-                       str(d / "plain"), stdin=pw.encode() + b"\n")  # fmt: skip
+                       gp(d / "plain"), stdin=pw.encode() + b"\n")  # fmt: skip
     finally:
         shutil.rmtree(d)
 
@@ -745,7 +766,7 @@ def decrypt(keys, data: bytes, pw: str | None = None, who: str = "out") -> bytes
     try:
         (d / "ct").write_bytes(data)
         args = ["--passphrase-fd", "0"] if pw is not None else []
-        return gpg_run(keys["homes"][who], *args, "--decrypt", str(d / "ct"), stdin=(pw or "").encode() + b"\n")
+        return gpg_run(keys["homes"][who], *args, "--decrypt", gp(d / "ct"), stdin=(pw or "").encode() + b"\n")
     finally:
         shutil.rmtree(d)
 
@@ -798,7 +819,7 @@ def test_key_from_a_secret_store_uses_a_temporary_keyring(tmp_path, crypt, capsy
 
 
 def test_key_from_the_personal_keyring(tmp_path, crypt, monkeypatch):
-    monkeypatch.setenv("GNUPGHOME", str(crypt["homes"]["user"]))
+    monkeypatch.setenv("GNUPGHOME", gp(crypt["homes"]["user"]))
     src, dst = tmp_path / "in.csv.gpg", tmp_path / "out.csv"
     src.write_bytes(to_key(crypt, CSV))
     assert main(["anonymize", str(src), str(dst), "--passphrase", "env:KEY_PW"]) == 0
@@ -846,7 +867,7 @@ def test_output_passphrase_that_also_opens_the_input_is_refused(tmp_path, crypt,
     try:
         (d / "plain").write_bytes(CSV)
         src.write_bytes(gpg_run(crypt["homes"]["in"], "--passphrase-fd", "0", "--trust-model", "always", "-r", crypt["in"],
-                                "--symmetric", "--encrypt", "--output", "-", str(d / "plain"),
+                                "--symmetric", "--encrypt", "--output", "-", gp(d / "plain"),
                                 stdin=OUT_PW.encode() + b"\n"))  # fmt: skip
     finally:
         shutil.rmtree(d)
@@ -970,9 +991,9 @@ def test_second_review_findings_with_gpg(tmp_path, crypt, capsys, monkeypatch):
                 stdin=b"\n")  # fmt: skip
         (home / "plain").write_bytes(CSV)
         signed.write_bytes(gpg_run(home, "--passphrase-fd", "0", "--sign", "--symmetric", "--output", "-",
-                                   str(home / "plain"), stdin=IN_PW.encode() + b"\n"))  # fmt: skip
+                                   gp(home / "plain"), stdin=IN_PW.encode() + b"\n"))  # fmt: skip
     finally:
-        subprocess.run([shutil.which("gpgconf") or "gpgconf", "--homedir", str(home), "--kill", "all"], capture_output=True)
+        subprocess.run([shutil.which("gpgconf") or "gpgconf", "--homedir", gp(home), "--kill", "all"], capture_output=True)
         shutil.rmtree(home, ignore_errors=True)
     assert main(["anonymize", str(signed), str(tmp_path / "signed.csv"), *pw]) == 0
 
@@ -1008,7 +1029,7 @@ def test_second_review_findings_with_gpg(tmp_path, crypt, capsys, monkeypatch):
     key = ["--key", crypt["ref"]("in_private"), "--passphrase", "env:KEY_PW", "--encrypt-key", crypt["ref"]("out_public")]
     assert main(["anonymize", str(src), str(dst), *key]) == 0
     plain = decrypt(crypt, dst.read_bytes())
-    monkeypatch.setenv("GNUPGHOME", str(crypt["homes"]["out"]))  # the verifier's own keyring holds the output key
+    monkeypatch.setenv("GNUPGHOME", gp(crypt["homes"]["out"]))  # the verifier's own keyring holds the output key
     assert main(["verify", str(src), str(dst), *key]) == 0
     capsys.readouterr()
     dst.write_bytes(to_key(crypt, plain))  # the same anonymized content, encrypted to the input key instead

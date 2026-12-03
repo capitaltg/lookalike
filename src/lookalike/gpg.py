@@ -18,6 +18,7 @@ Rules this module keeps:
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import shutil
@@ -99,6 +100,36 @@ def key_ids(fingerprint: str) -> set[str]:
     return {f, f[-16:], f[:16]}
 
 
+@functools.lru_cache(maxsize=None)
+def _wants_posix_paths(exe: str) -> bool:
+    """Git for Windows ships an MSYS build of gpg: it reads ``C:\\Users\\x`` as a
+    relative path and wants ``/c/Users/x``. Gpg4win's build takes Windows paths."""
+    if os.name != "nt":
+        return False
+    try:
+        said = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=30).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(re.search(r"^Home: /", said, re.M))
+
+
+def path_for(exe: str, p: object) -> str:
+    """The path ``p`` in the form this gpg program reads."""
+    s = str(p)
+    if not _wants_posix_paths(exe):
+        return s
+    if cyg := shutil.which("cygpath", path=os.path.dirname(exe)):
+        try:
+            r = subprocess.run([cyg, "-u", s], capture_output=True, text=True, timeout=30)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    drive, rest = os.path.splitdrive(os.path.abspath(s))
+    rest = rest.replace("\\", "/")
+    return f"/{drive[0].lower()}{rest}" if len(drive) == 2 else rest
+
+
 class Gpg:
     def __init__(self) -> None:
         exe = shutil.which("gpg") or shutil.which("gpg2")
@@ -152,7 +183,8 @@ class Gpg:
         for home in self._homes:
             if conf and home.exists():  # the agent holds the imported key (and, on Windows, the directory)
                 try:
-                    subprocess.run([conf, "--homedir", str(home), "--kill", "all"], capture_output=True, timeout=30)
+                    where = path_for(self.exe, home)
+                    subprocess.run([conf, "--homedir", where, "--kill", "all"], capture_output=True, timeout=30)
                 except (OSError, subprocess.SubprocessError):
                     pass
             for _ in range(10):  # on Windows the directory may stay locked for a moment after the agent stops
@@ -174,9 +206,9 @@ class Gpg:
     def _run(self, args: list[str], home: Path | None, stdin: bytes = b"", limit: int | None = None) -> _Result:
         """Run gpg, feed it ``stdin`` and collect its standard output, up to ``limit`` bytes."""
         status = self._log()
-        cmd = [self.exe, "--no-options", "--batch", "--no-tty", "--yes", "--status-file", str(status)]
+        cmd = [self.exe, "--no-options", "--batch", "--no-tty", "--yes", "--status-file", path_for(self.exe, status)]
         if home is not None:
-            cmd += ["--homedir", str(home)]
+            cmd += ["--homedir", path_for(self.exe, home)]
         env = {**os.environ, "LC_ALL": "C"}
         out, err = bytearray(), bytearray()
         unfed: list[BaseException] = []
@@ -290,15 +322,19 @@ class Gpg:
 
     @staticmethod
     def _opened(r: _Result) -> bool:
-        """Decrypted and integrity-checked, with gpg reporting success and having read all of the input."""
-        return (
-            r.rc == 0
-            and r.fed
-            and not r.too_big
-            and r.has("DECRYPTION_OKAY")
-            and r.has("GOODMDC")
-            and not r.has("DECRYPTION_FAILED")
-        )
+        """Decrypted and integrity-checked, with all of the input read and all of the output received."""
+        if not (r.fed and not r.too_big and r.has("DECRYPTION_OKAY") and r.has("GOODMDC")) or r.has("DECRYPTION_FAILED"):
+            return False
+        sizes = [int(s[1]) for s in r.status if s[0] == "PLAINTEXT_LENGTH" and len(s) > 1 and s[1].isdigit()]
+        if sizes and sum(sizes) != len(r.out):
+            return False
+        if r.rc == 0:
+            return True
+        # GnuPG 2.4 and older exit with an error after a message with a hidden recipient was opened
+        # through another recipient: trying our key on the hidden one failed, as it should. Nothing
+        # else may have gone wrong.
+        hidden = any(s[0] == "ENC_TO" and len(s) > 1 and not s[1].strip("0") for s in r.status)
+        return hidden and all(where == "gpg-exit" for where, _ in r.codes())
 
     def decrypt(
         self, data: bytes, passphrase: bytes | None, home: Path | None, limit: int | None, name: str

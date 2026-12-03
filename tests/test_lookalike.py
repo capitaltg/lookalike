@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import random
 import re
 from collections import Counter
@@ -523,7 +524,9 @@ def test_review_profiles(tmp_path, monkeypatch, capsys):
     stray = tmp_path / "lookalike.toml.tmp"
     stray.symlink_to(cfg)
     assert main(["profile", "save", "new", "--keep", "id"]) == 0
-    assert cfg.stat().st_mode & 0o777 == 0o600 and not cfg.is_symlink() and stray.is_symlink()
+    assert not cfg.is_symlink() and stray.is_symlink()
+    if os.name == "posix":  # Windows has no owner-only mode to keep
+        assert cfg.stat().st_mode & 0o777 == 0o600
     assert set(config.load_all(cfg)) == {"keepme", "new"}
     stray.unlink()
     assert len(list(tmp_path.glob("lookalike.toml*"))) == 1
