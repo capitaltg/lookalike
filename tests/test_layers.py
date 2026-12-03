@@ -830,6 +830,8 @@ def test_key_from_a_secret_store_uses_a_temporary_keyring(tmp_path, crypt, capsy
     assert "--key" in capsys.readouterr().err
     assert main(["anonymize", str(src), str(dst), "--key", crypt["ref"]("in_private")]) == 1  # key is locked
     assert "passphrase" in capsys.readouterr().err
+    # ... and gpg was told not to ask for it: a prompt for a key from a secret store would wait for ever
+    assert any("--pinentry-mode cancel" in argv for argv in crypt["seen"]["argv"])
     assert main(["anonymize", str(src), str(dst), "--key", crypt["ref"]("in_public"), "--passphrase", "env:KEY_PW"]) == 1
     assert "does not hold a private key" in capsys.readouterr().err
     args = ["--key", crypt["ref"]("in_private"), "--passphrase", "env:KEY_PW"]

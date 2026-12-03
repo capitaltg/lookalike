@@ -303,12 +303,15 @@ class Gpg:
         fed = len(started) == 3 and not flags["unfed"] and not started[0].is_alive()
         return _Result(p.returncode, bytes(out), words, bytes(err).decode("utf-8", "replace"), flags["too_big"], fed)
 
-    def _pass(self, passphrase: bytes | None) -> tuple[list[str], bytes]:
+    def _pass(self, passphrase: bytes | None, home: Path | None = None) -> tuple[list[str], bytes]:
         """Arguments that make gpg take the passphrase from the first line of its standard input.
 
-        gpg reads that line one byte at a time, so the data can follow it on the same stream."""
+        gpg reads that line one byte at a time, so the data can follow it on the same stream.
+        Without a passphrase, gpg may ask for one in its own prompt, but only for the
+        user's own keyring: a key that came from a secret store never prompts (on a
+        machine nobody is watching, the prompt would wait for ever)."""
         if passphrase is None:
-            return [], b""
+            return (["--pinentry-mode", "cancel"] if home is not None else []), b""
         args = ["--pinentry-mode", "loopback", "--passphrase-fd", "0"]
         if self.version >= (2, 2, 7):
             args.append("--no-symkey-cache")
@@ -348,7 +351,7 @@ class Gpg:
     # -- messages ---------------------------------------------------------
 
     def _decrypt(self, data: bytes, passphrase: bytes | None, home: Path | None, limit: int | None) -> _Result:
-        extra, first = self._pass(passphrase)
+        extra, first = self._pass(passphrase, home)
         # A signature inside the message is not checked (its key is usually not at hand, and a
         # missing one would make gpg report failure); integrity comes from the encryption itself.
         return self._run([*extra, "--skip-verify", "--output", "-", "--decrypt"], home, first + data, limit)
@@ -395,7 +398,7 @@ class Gpg:
             return Decrypted(r.out, visible | used, hidden > known_hidden)
         codes = {code for _, code in r.codes()}
         asked = r.has("NEED_PASSPHRASE_SYM") or r.has("NEED_PASSPHRASE")
-        if passphrase is None and (asked or 11 in codes):
+        if passphrase is None and (asked or codes & {11, 85, 99}):  # bad passphrase, no pinentry, cancelled
             why = f"a passphrase is needed; name it with --passphrase ({r.said()})"
         elif 11 in codes or r.has("BAD_PASSPHRASE") or "Bad passphrase" in r.err:
             why = "wrong passphrase"

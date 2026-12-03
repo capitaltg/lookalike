@@ -134,7 +134,8 @@ when the run ends. Your own gpg keyring is neither read nor changed. Without
 `--key`, your own keyring is used, so a key you have already imported with
 `gpg --import` works as it does with `gpg` itself; `--passphrase` then unlocks
 it. If you leave `--passphrase` out, gpg asks for it in its own prompt window
-when it can, and the run waits for you.
+when it can, and the run waits for you. With `--key`, nothing is ever asked: a
+key that needs a passphrase and gets none stops the run.
 
 Your `gpg.conf` is not read, so a setting there cannot send decrypted data to
 a file. A file encrypted without integrity protection (very old tools) is
