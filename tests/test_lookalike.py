@@ -538,7 +538,7 @@ def test_review_profiles(tmp_path, monkeypatch, capsys):
     assert re.search(r"^email\s+uuid", capsys.readouterr().out, re.M)
 
     # hand-written profile names that need quoting list as valid TOML
-    cfg.write_text('["a.b"]\nkeep = ["id"]\n\n["日本 語".types]\nid = "int"\n')
+    cfg.write_text('["a.b"]\nkeep = ["id"]\n\n["日本 語".types]\nid = "int"\n', encoding="utf-8")
     capsys.readouterr()
     assert main(["profile", "list"]) == 0
     text = capsys.readouterr().out
