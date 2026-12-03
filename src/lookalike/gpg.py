@@ -31,6 +31,7 @@ from pathlib import Path
 
 MIN_VERSION = (2, 2, 0)
 CHUNK = 1 << 20
+GRACE = 10  # seconds a pipe may stay open after gpg has exited (a helper it started can hold it)
 ERR_KEEP = 1 << 16  # how much of gpg's error text is kept (in memory) to classify a failure
 
 # libgpg-error codes (the low 16 bits of the number in an ERROR or FAILURE status line)
@@ -130,6 +131,25 @@ def path_for(exe: str, p: object) -> str:
     return f"/{drive[0].lower()}{rest}" if len(drive) == 2 else rest
 
 
+def _gpgconf(exe: str) -> str | None:
+    return shutil.which("gpgconf", path=os.path.dirname(exe)) or shutil.which("gpgconf")
+
+
+def launch_agent(exe: str, home: object = None) -> None:
+    """Start the gpg-agent of a keyring before gpg needs it.
+
+    Left to gpg, the agent starts as a child of the gpg run that first needs it
+    and, on Windows, inherits the pipes that run's output is read from; the end
+    of the output would then never arrive. Started here it has no pipes at all."""
+    if conf := _gpgconf(exe):
+        where = ["--homedir", path_for(exe, home)] if home is not None else []
+        try:
+            null = subprocess.DEVNULL
+            subprocess.run([conf, *where, "--launch", "gpg-agent"], stdin=null, stdout=null, stderr=null, timeout=60)
+        except (OSError, subprocess.SubprocessError):
+            pass  # gpg will start it itself
+
+
 class Gpg:
     def __init__(self) -> None:
         exe = shutil.which("gpg") or shutil.which("gpg2")
@@ -152,6 +172,7 @@ class Gpg:
             )
         self._scratch: Path | None = None
         self._homes: list[Path] = []
+        self._agents: set[Path | None] = set()  # keyrings whose agent was started
         self._n = 0
 
     # -- temporary places -------------------------------------------------
@@ -179,7 +200,7 @@ class Gpg:
 
     def close(self) -> None:
         """Stop the agents and delete every temporary keyring. May be called again."""
-        conf = shutil.which("gpgconf", path=os.path.dirname(self.exe)) or shutil.which("gpgconf")
+        conf = _gpgconf(self.exe)
         for home in self._homes:
             if conf and home.exists():  # the agent holds the imported key (and, on Windows, the directory)
                 try:
@@ -205,59 +226,71 @@ class Gpg:
 
     def _run(self, args: list[str], home: Path | None, stdin: bytes = b"", limit: int | None = None) -> _Result:
         """Run gpg, feed it ``stdin`` and collect its standard output, up to ``limit`` bytes."""
+        if home not in self._agents:
+            self._agents.add(home)
+            launch_agent(self.exe, home)
         status = self._log()
         cmd = [self.exe, "--no-options", "--batch", "--no-tty", "--yes", "--status-file", path_for(self.exe, status)]
         if home is not None:
             cmd += ["--homedir", path_for(self.exe, home)]
         env = {**os.environ, "LC_ALL": "C"}
         out, err = bytearray(), bytearray()
-        unfed: list[BaseException] = []
-        too_big = finished = False
-        started: list[threading.Thread] = []
+        flags = {"unfed": False, "too_big": False}
         try:
             pipe = subprocess.PIPE
             p = subprocess.Popen(cmd + args, stdin=pipe, stdout=pipe, stderr=pipe, env=env)
         except OSError as e:
             raise GpgError(f"cannot run {self.exe}: {e}") from None
+
+        def feed() -> None:
+            try:
+                p.stdin.write(stdin)
+                p.stdin.close()
+            except (OSError, ValueError):  # gpg stopped reading before the end
+                flags["unfed"] = True
+
+        def collect() -> None:
+            try:
+                while chunk := p.stdout.read1(CHUNK):
+                    out.extend(chunk)
+                    if limit is not None and len(out) > limit:
+                        flags["too_big"] = True
+                        p.kill()
+                        break
+            except (OSError, ValueError):
+                pass
+
+        def drain() -> None:  # kept in memory, and only the first part
+            try:
+                while chunk := p.stderr.read1(CHUNK):
+                    if len(err) < ERR_KEEP:
+                        err.extend(chunk[: ERR_KEEP - len(err)])
+            except (OSError, ValueError):
+                pass
+
+        started: list[threading.Thread] = []
+        finished = False
         try:
-
-            def feed() -> None:
-                try:
-                    p.stdin.write(stdin)
-                    p.stdin.close()
-                except (OSError, ValueError) as e:  # gpg stopped reading before the end
-                    unfed.append(e)
-
-            def drain() -> None:  # kept in memory, and only the first part
-                try:
-                    while chunk := p.stderr.read(CHUNK):
-                        if len(err) < ERR_KEEP:
-                            err.extend(chunk[: ERR_KEEP - len(err)])
-                except (OSError, ValueError):
-                    pass
-
-            for work in (feed, drain):
+            for work in (feed, collect, drain):
                 t = threading.Thread(target=work, daemon=True)
                 t.start()
                 started.append(t)
-            while chunk := p.stdout.read(CHUNK):
-                out += chunk
-                if limit is not None and len(out) > limit:
-                    too_big = True
-                    break
-            finished = not too_big
-        finally:
-            if not finished:  # over the limit, interrupted, or something broke: do not wait for gpg to finish
-                p.kill()
-            p.stdout.close()
             p.wait()
+            finished = True
+        finally:
+            if not finished:  # interrupted, or something broke: do not wait for gpg to finish
+                p.kill()
+                p.wait()
+            # Everything gpg wrote is read within moments of its exit. A pipe that stays open longer is
+            # being held by a helper gpg started; its reader is left behind rather than waited for.
             for t in started:
-                t.join(30)
-            for f in (p.stdin, p.stderr):
-                try:
-                    f.close()
-                except OSError:
-                    pass
+                t.join(GRACE)
+            for t, f in zip(started, (p.stdin, p.stdout, p.stderr)):
+                if not t.is_alive():
+                    try:
+                        f.close()
+                    except OSError:
+                        pass
             try:
                 lines = status.read_text("utf-8", "replace").splitlines() if finished else []
             except OSError:
@@ -267,8 +300,8 @@ class Gpg:
             except OSError:
                 pass
         words = [w for ln in lines if ln.startswith("[GNUPG:] ") and (w := ln.split()[1:])]
-        fed = len(started) == 2 and not unfed and not started[0].is_alive()
-        return _Result(p.returncode, bytes(out), words, err.decode("utf-8", "replace"), too_big, fed)
+        fed = len(started) == 3 and not flags["unfed"] and not started[0].is_alive()
+        return _Result(p.returncode, bytes(out), words, bytes(err).decode("utf-8", "replace"), flags["too_big"], fed)
 
     def _pass(self, passphrase: bytes | None) -> tuple[list[str], bytes]:
         """Arguments that make gpg take the passphrase from the first line of its standard input.

@@ -450,7 +450,7 @@ def test_gpg_errors_never_repeat_what_gpg_printed(tmp_path):
     fake.write_text(f"#!{sys.executable}\nimport os, sys\nos.read(0, 1)\nos.close(0)\nsys.stdout.write('ciphertext')\n")
     fake.chmod(0o755)
     g = Gpg.__new__(Gpg)
-    g.exe, g.version, g._scratch, g._homes, g._n = str(fake), (2, 4, 0), None, [], 0
+    g.exe, g.version, g._scratch, g._homes, g._n, g._agents = str(fake), (2, 4, 0), None, [], 0, {tmp_path}
     try:
         with pytest.raises(GpgError, match="stopped reading before the end"):
             g.encrypt(b"x" * (8 << 20), tmp_path, recipients=["F" * 40])
@@ -664,13 +664,37 @@ def gp(p) -> str:
 IN_PW, OUT_PW, KEY_PW = "input passphrase", "output passphrase", "key passphrase"
 
 
+_LAUNCHED: set = set()
+
+
 def gpg_run(home, *args, stdin: bytes = b"") -> bytes:
+    from lookalike.gpg import launch_agent
+
+    if home not in _LAUNCHED:  # see launch_agent: an agent started by gpg itself can hold our pipes open
+        _LAUNCHED.add(home)
+        no_prompt(home)
+        launch_agent(GPG, home)
     r = subprocess.run(
         [GPG, "--homedir", gp(home), "--batch", "--no-tty", "--yes", "--pinentry-mode", "loopback", *args],
         input=stdin, capture_output=True,
     )  # fmt: skip
     assert r.returncode == 0, r.stderr.decode(errors="replace")
     return r.stdout
+
+
+def no_prompt(home) -> None:
+    """Make the agent of a test keyring fail at once where it would otherwise ask for a
+    passphrase: on a machine with a desktop, a prompt window would wait for ever."""
+    if never := shutil.which("false"):
+        Path(home, "gpg-agent.conf").write_text(f"pinentry-program {gp(never)}\n")
+
+
+def drop(home) -> None:
+    """Stop the agent of a throwaway keyring and delete the keyring."""
+    if conf := shutil.which("gpgconf"):
+        subprocess.run([conf, "--homedir", gp(home), "--kill", "all"], capture_output=True)
+    shutil.rmtree(home, ignore_errors=True)
+    _LAUNCHED.discard(home)
 
 
 def short_dir() -> Path:
@@ -687,6 +711,8 @@ def keys():
             pytest.fail("gpg is required (LOOKALIKE_REQUIRE_GPG is set) but was not found")
         pytest.skip("gpg is not installed")
     homes = {"in": short_dir(), "out": short_dir(), "user": short_dir(), "empty": short_dir()}
+    for h in homes.values():
+        no_prompt(h)
     out = {"homes": homes}
     try:
         for who, pw in (("in", KEY_PW), ("out", "")):
@@ -704,11 +730,8 @@ def keys():
         gpg_run(homes["user"], "--import", stdin=out["in_private"])
         yield out
     finally:
-        conf = shutil.which("gpgconf")
         for h in homes.values():
-            if conf:
-                subprocess.run([conf, "--homedir", gp(h), "--kill", "all"], capture_output=True)
-            shutil.rmtree(h, ignore_errors=True)
+            drop(h)
 
 
 @pytest.fixture
@@ -965,7 +988,7 @@ def test_hidden_recipient_cannot_become_the_output_key(tmp_path, crypt, capsys):
         hidden = gpg_run(home, "--trust-model", "always", "-r", crypt["in"], "--hidden-recipient", crypt["out"],
                          "--encrypt", "--output", "-", stdin=CSV)  # fmt: skip
     finally:
-        shutil.rmtree(home)
+        drop(home)
     src, dst = tmp_path / "in.csv.gpg", tmp_path / "out.csv.gpg"
     src.write_bytes(hidden)
     key = ["--key", crypt["ref"]("in_private"), "--passphrase", "env:KEY_PW"]
@@ -993,8 +1016,7 @@ def test_second_review_findings_with_gpg(tmp_path, crypt, capsys, monkeypatch):
         signed.write_bytes(gpg_run(home, "--passphrase-fd", "0", "--sign", "--symmetric", "--output", "-",
                                    gp(home / "plain"), stdin=IN_PW.encode() + b"\n"))  # fmt: skip
     finally:
-        subprocess.run([shutil.which("gpgconf") or "gpgconf", "--homedir", gp(home), "--kill", "all"], capture_output=True)
-        shutil.rmtree(home, ignore_errors=True)
+        drop(home)
     assert main(["anonymize", str(signed), str(tmp_path / "signed.csv"), *pw]) == 0
 
     # verify applies --copy to the original's names: the copy's names differ where .gpg was dropped
@@ -1042,6 +1064,6 @@ def test_second_review_findings_with_gpg(tmp_path, crypt, capsys, monkeypatch):
         dst.write_bytes(gpg_run(home, "--trust-model", "always", "-r", crypt["in"], "-r", crypt["out"],
                                 "--encrypt", "--output", "-", stdin=plain))  # fmt: skip
     finally:
-        shutil.rmtree(home)
+        drop(home)
     assert main(["verify", str(src), str(dst), *key]) == 1  # to the output key, but to the input key as well
     assert "that key alone" in capsys.readouterr().err

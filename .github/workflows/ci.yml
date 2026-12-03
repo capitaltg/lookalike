@@ -51,7 +51,7 @@ jobs:
   test-windows:
     name: Tests (Windows, Git Bash)
     runs-on: windows-2025
-    timeout-minutes: 20
+    timeout-minutes: 12
     permissions:
       contents: read
     defaults:
@@ -70,7 +70,8 @@ jobs:
           LOOKALIKE_REQUIRE_GPG: "1"
         run: |
           command -v gpg && gpg --version | head -1
-          uv run --locked --python 3.12 pytest -q
+          # -v and the hang dump: a gpg prompt or a held pipe shows up here as a test that never ends
+          uv run --locked --python 3.12 pytest -v -o faulthandler_timeout=150
 
   build:
     name: Build and smoke-test the wheel
