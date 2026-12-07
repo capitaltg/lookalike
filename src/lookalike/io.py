@@ -2,11 +2,16 @@
 
 Every format is normalised to ``records``: a list whose items are dicts, lists
 or scalars. CSV rows become ``{column: str}`` dicts; JSON keeps its nesting.
+
+``loads``/``dumps`` work on bytes, so a file that arrives compressed, encrypted
+or inside an archive never has to be written to disk in the clear; ``load`` and
+``save`` are the same thing for a plain file.
 """
 
 from __future__ import annotations
 
 import csv
+import io
 import itertools
 import json
 from dataclasses import dataclass, field
@@ -44,9 +49,9 @@ def guess_format(path: str | Path, fmt: str | None = None) -> str:
     return EXTENSIONS[ext]
 
 
-def _sniff_delimiter(path: Path, f) -> str:
+def _sniff_delimiter(name: str, f) -> str:
     """Pick the delimiter that parses the first records into the most, equally wide, rows."""
-    if path.suffix.lower() in (".tsv", ".tab"):
+    if Path(name).suffix.lower() in (".tsv", ".tab"):
         return "\t"
     best, width = ",", 1
     for d in (",", "\t", ";", "|"):
@@ -87,43 +92,65 @@ def _pyarrow():
     return pyarrow, pq
 
 
-def load(
-    path: str | Path,
-    fmt: str | None = None,
+def _text(data: bytes, name: str) -> str:
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{name}: not valid UTF-8 text ({e.reason} at byte {e.start})") from None
+
+
+def loads(
+    data: bytes,
+    fmt: str,
     delimiter: str | None = None,
     names: list[str] | None = None,
+    name: str = "input",
+    label: str | None = None,
 ) -> Dataset:
-    """Load a file. ``names`` overrides the internal CSV column names (used when
-    re-reading an output whose duplicate/blank headers were partly dropped)."""
-    path = Path(path)
-    fmt = guess_format(path, fmt)
+    """Parse the bytes of a file. ``name`` is the file's own name (``a.tsv``,
+    not ``a.tsv.gz``): it says ``.tsv`` means tabs. ``label`` is what error
+    messages call the file (default: ``name``). ``names`` overrides the internal
+    CSV column names (used when re-reading an output whose duplicate/blank
+    headers were partly dropped)."""
+    fmt = guess_format(name, fmt)
+    sniff_name, name = name, label or name
     if fmt == "csv":
-        with open(path, newline="", encoding="utf-8-sig") as f:
-            delim = delimiter or _sniff_delimiter(path, f)
-            rows = list(csv.reader(f, delimiter=delim))
+        f = io.StringIO(_text(data, name), newline="")
+        delim = delimiter or _sniff_delimiter(sniff_name, f)
+        rows = list(csv.reader(f, delimiter=delim))
         if not rows:
             return Dataset(fmt, [], {"delimiter": delim, "header": [], "names": []})
         header = rows[0]
         if names is not None and len(names) != len(header):
-            raise ValueError(f"{path}: expected {len(names)} columns, found {len(header)}")
+            raise ValueError(f"{name}: expected {len(names)} columns, found {len(header)}")
         names = list(names) if names is not None else _unique_names(header)
         records = []
         for n, row in enumerate(rows[1:], start=2):
             if len(row) > len(names):
-                raise ValueError(f"{path}: row {n} has {len(row)} cells but the header has {len(names)}")
+                raise ValueError(f"{name}: row {n} has {len(row)} cells but the header has {len(names)}")
             records.append(dict(zip(names, row)))
         return Dataset(fmt, records, {"delimiter": delim, "header": header, "names": names})
     if fmt == "json":
-        with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f)
-        if isinstance(data, list):
-            return Dataset(fmt, data, {"top": "list"})
-        return Dataset(fmt, [data], {"top": "single"})
+        try:
+            top = json.loads(_text(data, name))
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{name}: not valid JSON: {e}") from None
+        if isinstance(top, list):
+            return Dataset(fmt, top, {"top": "list"})
+        return Dataset(fmt, [top], {"top": "single"})
     if fmt == "jsonl":
-        with open(path, encoding="utf-8-sig") as f:
-            return Dataset(fmt, [json.loads(line) for line in f if line.strip()])
+        # Lines end at \n, \r\n or \r only, as when reading a text file: other
+        # Unicode line separators are legal inside a JSON string.
+        lines = io.StringIO(_text(data, name), newline=None)
+        try:
+            return Dataset(fmt, [json.loads(line) for line in lines if line.strip()])
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{name}: not valid JSON Lines: {e}") from None
     pa, pq = _pyarrow()
-    table = pq.read_table(path)
+    try:
+        table = pq.read_table(pa.BufferReader(data))
+    except pa.ArrowException as e:
+        raise ValueError(f"{name}: not a readable Parquet file: {e}") from None
     limits = {}
     for fld in table.schema:
         if pa.types.is_integer(fld.type):
@@ -133,36 +160,49 @@ def load(
     return Dataset(fmt, table.to_pylist(), {"schema": table.schema, "int_limits": limits})
 
 
+def dumps(ds: Dataset, records: list, dropped: Callable[[str], bool] = lambda p: False) -> bytes:
+    """``records`` as the bytes of a file in the format (and layout) of ``ds``."""
+    if ds.fmt == "csv":
+        cols = [(h, n) for h, n in zip(ds.meta["header"], ds.meta["names"]) if not dropped(n)]
+        f = io.StringIO(newline="")
+        w = csv.writer(f, delimiter=ds.meta["delimiter"], lineterminator="\n")
+        if ds.meta["names"]:
+            w.writerow([h for h, _ in cols])
+        for rec in records:
+            w.writerow([rec[n] for _, n in cols if n in rec])
+        return f.getvalue().encode("utf-8")
+    if ds.fmt == "json":
+        top: Any = records if ds.meta.get("top") == "list" else records[0]
+        return (json.dumps(top, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    if ds.fmt == "jsonl":
+        return "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records).encode("utf-8")
+    pa, pq = _pyarrow()
+    schema = ds.meta["schema"]
+    keep = [fld for fld in schema if not dropped(fld.name)]
+    if not keep:
+        raise ValueError("cannot drop every column of a Parquet file")
+    table = pa.Table.from_pylist(records, schema=pa.schema(keep))
+    sink = io.BytesIO()
+    pq.write_table(table, sink)
+    return sink.getvalue()
+
+
+def load(
+    path: str | Path,
+    fmt: str | None = None,
+    delimiter: str | None = None,
+    names: list[str] | None = None,
+) -> Dataset:
+    """Load a plain file (not compressed, encrypted or archived; see ``lookalike.layers``)."""
+    path = Path(path)
+    return loads(path.read_bytes(), guess_format(path, fmt), delimiter, names, str(path))
+
+
 def save(
     ds: Dataset,
     records: list,
     path: str | Path,
     dropped: Callable[[str], bool] = lambda p: False,
 ) -> None:
-    """Write ``records`` in the format (and layout) of ``ds``."""
-    path = Path(path)
-    if ds.fmt == "csv":
-        cols = [(h, n) for h, n in zip(ds.meta["header"], ds.meta["names"]) if not dropped(n)]
-        with open(path, "w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f, delimiter=ds.meta["delimiter"], lineterminator="\n")
-            if ds.meta["names"]:
-                w.writerow([h for h, _ in cols])
-            for rec in records:
-                w.writerow([rec[n] for _, n in cols if n in rec])
-    elif ds.fmt == "json":
-        data: Any = records if ds.meta.get("top") == "list" else records[0]
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.write("\n")
-    elif ds.fmt == "jsonl":
-        with open(path, "w", encoding="utf-8") as f:
-            for rec in records:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-    else:
-        pa, pq = _pyarrow()
-        schema = ds.meta["schema"]
-        keep = [fld for fld in schema if not dropped(fld.name)]
-        if not keep:
-            raise ValueError("cannot drop every column of a Parquet file")
-        table = pa.Table.from_pylist(records, schema=pa.schema(keep))
-        pq.write_table(table, path)
+    """Write ``records`` to a plain file in the format (and layout) of ``ds``."""
+    Path(path).write_bytes(dumps(ds, records, dropped))

@@ -1,5 +1,6 @@
 import csv
 import json
+import os
 import random
 import re
 from collections import Counter
@@ -189,9 +190,9 @@ def test_verify_catches_problems(tmp_path):
 def test_failed_verification_writes_nothing(tmp_path, monkeypatch):
     src, dst = tmp_path / "in.csv", tmp_path / "out.csv"
     make_csv(src, n=20)
-    import lookalike.cli as cli
+    import lookalike.layers as layers
 
-    monkeypatch.setattr(cli, "anonymize", lambda recs, opts: (recs, make_plans(recs, opts), None))
+    monkeypatch.setattr(layers, "anonymize", lambda recs, opts: (recs, make_plans(recs, opts), None))
     assert main(["anonymize", str(src), str(dst)]) == 2
     assert not dst.exists() and not list(tmp_path.glob("*.unverified"))
 
@@ -523,7 +524,9 @@ def test_review_profiles(tmp_path, monkeypatch, capsys):
     stray = tmp_path / "lookalike.toml.tmp"
     stray.symlink_to(cfg)
     assert main(["profile", "save", "new", "--keep", "id"]) == 0
-    assert cfg.stat().st_mode & 0o777 == 0o600 and not cfg.is_symlink() and stray.is_symlink()
+    assert not cfg.is_symlink() and stray.is_symlink()
+    if os.name == "posix":  # Windows has no owner-only mode to keep
+        assert cfg.stat().st_mode & 0o777 == 0o600
     assert set(config.load_all(cfg)) == {"keepme", "new"}
     stray.unlink()
     assert len(list(tmp_path.glob("lookalike.toml*"))) == 1
@@ -535,7 +538,7 @@ def test_review_profiles(tmp_path, monkeypatch, capsys):
     assert re.search(r"^email\s+uuid", capsys.readouterr().out, re.M)
 
     # hand-written profile names that need quoting list as valid TOML
-    cfg.write_text('["a.b"]\nkeep = ["id"]\n\n["日本 語".types]\nid = "int"\n')
+    cfg.write_text('["a.b"]\nkeep = ["id"]\n\n["日本 語".types]\nid = "int"\n', encoding="utf-8")
     capsys.readouterr()
     assert main(["profile", "list"]) == 0
     text = capsys.readouterr().out
