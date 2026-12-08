@@ -573,8 +573,8 @@ def test_review_a_pattern_with_zero_bytes_fills_a_large_column(tmp_path, monkeyp
     monkeypatch.setattr(core, "SAMPLE", 2)
     opts = Options(types={"v": "regex:\x00{0,2}[ab]"}, seed=1)
     out = bytearray()
-    data = b"v\n" + b"".join(b"value %d\n" % i for i in range(6))
-    report, _ = pipeline.anonymize(Stub(data), out.extend, "csv", "in.csv", "in.csv", opts)
+    data = b"".join(b'{"v": "value %d"}\n' % i for i in range(6))  # (JSON Lines: Python 3.10 reads no zero bytes in CSV)
+    report, _ = pipeline.anonymize(Stub(data), out.extend, "jsonl", "in.jsonl", "in.jsonl", opts)
     assert report["passed"] and report["columns"]["v"]["large"] and report["columns"]["v"]["distinct_out"] == 6
 
 

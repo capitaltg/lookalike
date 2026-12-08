@@ -388,7 +388,8 @@ def test_second_review_findings_without_gpg(tmp_path, capsys, monkeypatch):
         # a CSV reader gives up sooner still, on a cell that never ends; and with no --max-size, a
         # line that never ends stops where no more of it may be held
         assert main(["anonymize", "/dev/zero", str(out), "--format", "csv", "--max-size", "1"]) == 1
-        assert "field limit" in capsys.readouterr().err and not out.exists()
+        err = capsys.readouterr().err
+        assert ("field limit" in err or "NUL" in err) and not out.exists()  # (Python 3.10 refuses the zero bytes themselves)
         monkeypatch.setattr(layers, "DEFAULT_MAX_BYTES", 1 << 20)
         monkeypatch.setattr("lookalike.cli.DEFAULT_MAX_BYTES", 1 << 20)
         assert main(["anonymize", "/dev/zero", str(out), "--format", "jsonl"]) == 1
