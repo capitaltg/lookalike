@@ -49,7 +49,7 @@ class Fakes:
         self.rng = rng
         self.f = Faker(locale)
         self.f.random = rng
-        self._domains: dict[str, str] = {}
+        self.domains: tuple[dict[str, str], set[str]] = ({}, set())  # of the column being drawn
         self._weight_suffixes()
         self.GENERATORS: dict[str, Callable[[str], str]] = {
             "text": self.scramble,
@@ -101,9 +101,12 @@ class Fakes:
 
         self.f.add_provider(_Suffix)
 
-    def new_column(self) -> None:
-        """Forget per-column state (the email domain mapping)."""
-        self._domains = {}
+    def new_column(self) -> tuple[dict[str, str], set[str]]:
+        """Start a column: a new email domain mapping (the fake of each domain, and the fakes in use).
+
+        Returned so that a column drawn in several goes can put its own back (``domains``)."""
+        self.domains = ({}, set())
+        return self.domains
 
     # -- building blocks -------------------------------------------------
     @staticmethod
@@ -172,17 +175,18 @@ class Fakes:
         if not sep:
             return self.scramble(o)
         key = dom.casefold()
-        if key not in self._domains:
-            taken = set(self._domains.values())
+        fake_of, taken = self.domains
+        if key not in fake_of:
             while True:
                 d = f"{self.word(self.rng.randint(5, 9))}.example"
                 if d not in taken:
                     break
-            self._domains[key] = d
+            fake_of[key] = d
+            taken.add(d)
         user = self.f.user_name()
         if self.rng.random() < 0.5:
             user += str(self.rng.randint(1, 999))
-        return self._case(o, f"{user}@{self._domains[key]}")
+        return self._case(o, f"{user}@{fake_of[key]}")
 
     def phone(self, o: str) -> str:
         ds = [c for c in o if c.isdigit()]

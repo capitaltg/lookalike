@@ -10,13 +10,14 @@ or inside an archive never has to be written to disk in the clear; ``load`` and
 
 from __future__ import annotations
 
+import codecs
 import csv
 import io
 import itertools
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable, Iterator
 
 EXTENSIONS = {
     ".csv": "csv",
@@ -49,18 +50,23 @@ def guess_format(path: str | Path, fmt: str | None = None) -> str:
     return EXTENSIONS[ext]
 
 
-def _sniff_delimiter(name: str, f) -> str:
-    """Pick the delimiter that parses the first records into the most, equally wide, rows."""
+def _sniff(name: str, text: str, complete: bool) -> str | None:
+    """Pick the delimiter that parses the first records into the most, equally wide, rows.
+
+    ``text`` is the start of the file. Returns None when it does not hold the
+    first 25 records whole and more of the file is needed to tell.
+    """
     if Path(name).suffix.lower() in (".tsv", ".tab"):
         return "\t"
     best, width = ",", 1
     for d in (",", "\t", ";", "|"):
-        f.seek(0)
-        rows = [r for r in itertools.islice(csv.reader(f, delimiter=d), 25) if r]
+        rows = list(itertools.islice(csv.reader(io.StringIO(text, newline=""), delimiter=d), 26))
+        if len(rows) < 26 and not complete:
+            return None  # the last record read may have been cut short
+        rows = [r for r in rows[:25] if r]
         # The header must be the widest row (short rows are allowed).
         if rows and len(rows[0]) > width and all(len(r) <= len(rows[0]) for r in rows):
             best, width = d, len(rows[0])
-    f.seek(0)
     return best
 
 
@@ -99,6 +105,214 @@ def _text(data: bytes, name: str) -> str:
         raise ValueError(f"{name}: not valid UTF-8 text ({e.reason} at byte {e.start})") from None
 
 
+# --------------------------------------------------------------------------
+# reading and writing a chunk at a time (CSV and JSON Lines)
+
+STREAMED = ("csv", "jsonl")  # formats that can be read and written without holding the file
+CHUNK_CELLS = 400_000  # cells of a CSV file handled at a time
+CHUNK_RECORDS = 5_000  # records of a JSON Lines file handled at a time
+SNIFF = 1 << 16  # bytes looked at first to find a CSV delimiter; doubled until 25 records fit
+
+
+class _Chained(io.RawIOBase):
+    """Bytes already read from a stream, then the rest of it."""
+
+    def __init__(self, first: bytes, rest):
+        self._first, self._rest = memoryview(first), rest
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, b) -> int:
+        if self._first:
+            n = min(len(b), len(self._first))
+            b[:n] = self._first[:n]
+            self._first = self._first[n:]
+            return n
+        data = self._rest.read(len(b))
+        b[: len(data)] = data
+        return len(data)
+
+
+def _lines(stream, name: str, newline: str | None) -> Iterator[str]:
+    """The text lines of a byte stream, as a text file opened with ``newline`` gives them."""
+    text = io.TextIOWrapper(stream, encoding="utf-8-sig", newline=newline)
+    try:
+        text._CHUNK_SIZE = 1 << 18  # the default reads 8 KiB at a time
+    except (AttributeError, ValueError):  # pragma: no cover
+        pass
+    try:
+        yield from text
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{name}: not valid UTF-8 text ({e.reason})") from None
+    finally:
+        try:
+            text.detach()  # the stream is the caller's to close
+        except ValueError:  # ... and was closed already
+            pass
+
+
+class CsvReader:
+    """A CSV file read from a byte stream: the header now, the rows in chunks.
+
+    ``name`` is the file's own name (``a.tsv``, not ``a.tsv.gz``): it says that
+    ``.tsv`` means tabs. ``label`` is what error messages call the file.
+    ``names`` overrides the internal column names (used when re-reading an
+    output whose duplicate or blank headers were partly dropped).
+    """
+
+    fmt = "csv"
+
+    def __init__(
+        self,
+        stream,
+        name: str = "input",
+        delimiter: str | None = None,
+        names: list[str] | None = None,
+        label: str | None = None,
+        chunk_rows: int | None = None,
+    ):
+        self.label = label or name
+        if not delimiter:
+            stream, delimiter = self._find_delimiter(stream, name)
+        self._reader = csv.reader(_lines(stream, self.label, ""), delimiter=delimiter)
+        self._row = 1
+        header = self._next()
+        if header is None:
+            self.empty, header, names = True, [], []
+        else:
+            self.empty = False
+            if names is not None and len(names) != len(header):
+                raise ValueError(f"{self.label}: expected {len(names)} columns, found {len(header)}")
+            names = list(names) if names is not None else _unique_names(header)
+        self.meta = {"delimiter": delimiter, "header": header, "names": names}
+        self.names: list[str] = names
+        self.chunk_rows = chunk_rows or max(1, CHUNK_CELLS // max(1, len(names)))
+
+    def _find_delimiter(self, stream, name: str):
+        """Read just enough of the start of the file to tell the delimiter."""
+        got, size, decoder = b"", SNIFF, None
+        while True:
+            more = stream.read(size - len(got))
+            got += more
+            complete = not more
+            try:
+                decoder = codecs.getincrementaldecoder("utf-8-sig")()
+                text = decoder.decode(got, final=complete)
+            except UnicodeDecodeError as e:
+                raise ValueError(f"{self.label}: not valid UTF-8 text ({e.reason} at byte {e.start})") from None
+            try:
+                found = _sniff(name, text, complete)
+            except csv.Error as e:  # the message quotes no data
+                raise ValueError(f"{self.label}: {e}") from None
+            if found is not None:
+                return io.BufferedReader(_Chained(got, stream), 1 << 18), found
+            size *= 2
+
+    def _next(self) -> list[str] | None:
+        try:
+            return next(self._reader, None)
+        except csv.Error as e:  # e.g. a field over the csv module's size limit; the message quotes no data
+            raise ValueError(f"{self.label}: row {self._row}: {e}") from None
+
+    def chunks(self) -> Iterator[list[list[str]]]:
+        """Lists of rows (each a list of cells), ``chunk_rows`` at a time."""
+        width, take = len(self.names), self.chunk_rows
+        while True:
+            try:
+                rows = list(itertools.islice(self._reader, take))
+            except csv.Error as e:
+                raise ValueError(f"{self.label}: after row {self._row}: {e}") from None
+            if not rows:
+                return
+            if max(map(len, rows)) > width:
+                n, row = next((n, r) for n, r in enumerate(rows, start=self._row + 1) if len(r) > width)
+                raise ValueError(f"{self.label}: row {n} has {len(row)} cells but the header has {width}")
+            self._row += len(rows)
+            yield rows
+
+
+class JsonlReader:
+    """A JSON Lines file read from a byte stream, in chunks of records."""
+
+    fmt = "jsonl"
+
+    def __init__(self, stream, name: str = "input", label: str | None = None, chunk_rows: int | None = None, **_):
+        self.label = label or name
+        self.meta: dict = {}
+        self.chunk_rows = chunk_rows or CHUNK_RECORDS
+        # Lines end at \n, \r\n or \r only, as when reading a text file: other
+        # Unicode line separators are legal inside a JSON string.
+        self._lines = _lines(stream, self.label, None)
+
+    def chunks(self) -> Iterator[list]:
+        loads, take, out = json.loads, self.chunk_rows, []
+        try:
+            for line in self._lines:
+                if line.strip():
+                    out.append(loads(line))
+                    if len(out) >= take:
+                        yield out
+                        out = []
+        except json.JSONDecodeError as e:
+            raise ValueError(f"{self.label}: not valid JSON Lines: {e}") from None
+        except RecursionError:
+            raise ValueError(f"{self.label}: not valid JSON Lines: nested too deeply") from None
+        if out:
+            yield out
+
+
+def reader(fmt: str, stream, **kw) -> CsvReader | JsonlReader:
+    return CsvReader(stream, **kw) if fmt == "csv" else JsonlReader(stream, **kw)
+
+
+class CsvWriter:
+    """Turns chunks of rows into the bytes of a CSV file laid out like the original."""
+
+    def __init__(self, meta: dict, dropped: Callable[[str], bool] = lambda p: False):
+        self.meta = meta
+        self.kept = [(i, n) for i, n in enumerate(meta["names"]) if not dropped(n)]
+        self._buf = io.StringIO(newline="")
+        self._w = csv.writer(self._buf, delimiter=meta["delimiter"], lineterminator="\n")
+
+    def _take(self) -> bytes:
+        text = self._buf.getvalue()
+        self._buf.seek(0)
+        self._buf.truncate()
+        return text.encode("utf-8")
+
+    def header(self) -> bytes:
+        if self.meta["names"]:
+            header = self.meta["header"]
+            self._w.writerow([header[i] for i, _ in self.kept])
+        return self._take()
+
+    def rows(self, rows: Iterable) -> bytes:
+        """``rows`` hold the cells of the kept columns only."""
+        self._w.writerows(rows)
+        return self._take()
+
+
+class JsonlWriter:
+    def __init__(self, meta: dict | None = None, dropped: Callable[[str], bool] = lambda p: False):
+        pass
+
+    def header(self) -> bytes:
+        return b""
+
+    def rows(self, records: Iterable) -> bytes:
+        dumps = json.dumps
+        return "".join([dumps(rec, ensure_ascii=False) + "\n" for rec in records]).encode("utf-8")
+
+
+def writer(fmt: str, meta: dict, dropped: Callable[[str], bool] = lambda p: False) -> CsvWriter | JsonlWriter:
+    return CsvWriter(meta, dropped) if fmt == "csv" else JsonlWriter(meta, dropped)
+
+
+# --------------------------------------------------------------------------
+# whole files in memory
+
+
 def loads(
     data: bytes,
     fmt: str,
@@ -115,21 +329,10 @@ def loads(
     fmt = guess_format(name, fmt)
     sniff_name, name = name, label or name
     if fmt == "csv":
-        f = io.StringIO(_text(data, name), newline="")
-        delim = delimiter or _sniff_delimiter(sniff_name, f)
-        rows = list(csv.reader(f, delimiter=delim))
-        if not rows:
-            return Dataset(fmt, [], {"delimiter": delim, "header": [], "names": []})
-        header = rows[0]
-        if names is not None and len(names) != len(header):
-            raise ValueError(f"{name}: expected {len(names)} columns, found {len(header)}")
-        names = list(names) if names is not None else _unique_names(header)
-        records = []
-        for n, row in enumerate(rows[1:], start=2):
-            if len(row) > len(names):
-                raise ValueError(f"{name}: row {n} has {len(row)} cells but the header has {len(names)}")
-            records.append(dict(zip(names, row)))
-        return Dataset(fmt, records, {"delimiter": delim, "header": header, "names": names})
+        _text(data, name)  # says where the text stops being UTF-8
+        r = CsvReader(io.BytesIO(data), sniff_name, delimiter, names, name)
+        names = r.names
+        return Dataset(fmt, [dict(zip(names, row)) for rows in r.chunks() for row in rows], r.meta)
     if fmt == "json":
         try:
             top = json.loads(_text(data, name))
@@ -139,13 +342,8 @@ def loads(
             return Dataset(fmt, top, {"top": "list"})
         return Dataset(fmt, [top], {"top": "single"})
     if fmt == "jsonl":
-        # Lines end at \n, \r\n or \r only, as when reading a text file: other
-        # Unicode line separators are legal inside a JSON string.
-        lines = io.StringIO(_text(data, name), newline=None)
-        try:
-            return Dataset(fmt, [json.loads(line) for line in lines if line.strip()])
-        except json.JSONDecodeError as e:
-            raise ValueError(f"{name}: not valid JSON Lines: {e}") from None
+        _text(data, name)
+        return Dataset(fmt, [rec for recs in JsonlReader(io.BytesIO(data), label=name).chunks() for rec in recs])
     pa, pq = _pyarrow()
     try:
         table = pq.read_table(pa.BufferReader(data))
@@ -163,19 +361,13 @@ def loads(
 def dumps(ds: Dataset, records: list, dropped: Callable[[str], bool] = lambda p: False) -> bytes:
     """``records`` as the bytes of a file in the format (and layout) of ``ds``."""
     if ds.fmt == "csv":
-        cols = [(h, n) for h, n in zip(ds.meta["header"], ds.meta["names"]) if not dropped(n)]
-        f = io.StringIO(newline="")
-        w = csv.writer(f, delimiter=ds.meta["delimiter"], lineterminator="\n")
-        if ds.meta["names"]:
-            w.writerow([h for h, _ in cols])
-        for rec in records:
-            w.writerow([rec[n] for _, n in cols if n in rec])
-        return f.getvalue().encode("utf-8")
+        w = CsvWriter(ds.meta, dropped)
+        return w.header() + w.rows([rec[n] for _, n in w.kept if n in rec] for rec in records)
     if ds.fmt == "json":
         top: Any = records if ds.meta.get("top") == "list" else records[0]
         return (json.dumps(top, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     if ds.fmt == "jsonl":
-        return "".join(json.dumps(rec, ensure_ascii=False) + "\n" for rec in records).encode("utf-8")
+        return JsonlWriter().rows(records)
     pa, pq = _pyarrow()
     schema = ds.meta["schema"]
     keep = [fld for fld in schema if not dropped(fld.name)]

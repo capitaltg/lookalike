@@ -47,7 +47,9 @@ if not report["passed"]:
 
 `Access` holds the fields `passphrase`, `key`, `encrypt_passphrase`,
 `encrypt_key` (all references such as `env:VAR`, never the secret), `copy`,
-`skip` and `max_bytes`. `verify_paths(original, anonymized, opts, access)`
+`skip`, `max_bytes` (the limit for files that are loaded into memory) and
+`max_stream_bytes` (the limit for streamed CSV and JSON Lines files; `None`
+for no limit). `verify_paths(original, anonymized, opts, access)`
 re-checks a copy later; `inspect_path(path, opts, access)` returns the column
 plans of every data file.
 

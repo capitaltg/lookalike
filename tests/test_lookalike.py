@@ -9,7 +9,7 @@ import pytest
 
 from lookalike import Options, anonymize, load, make_plans, verify
 from lookalike.cli import main
-from lookalike.core import null_test, selector
+from lookalike.core import Mapper, null_test, selector
 from lookalike.detect import infer
 
 FIRST = ["Ann", "Bob", "Cara", "Dev", "Eli", "Fay", "Gus", "Hana"]
@@ -192,9 +192,15 @@ def test_failed_verification_writes_nothing(tmp_path, monkeypatch):
     make_csv(src, n=20)
     import lookalike.layers as layers
 
+    # an anonymizer that changes nothing: of a file that is streamed (CSV) and of one held in memory (JSON)
     monkeypatch.setattr(layers, "anonymize", lambda recs, opts: (recs, make_plans(recs, opts), None))
+    monkeypatch.setattr(Mapper, "rows", lambda self, names, rows: rows)
     assert main(["anonymize", str(src), str(dst)]) == 2
     assert not dst.exists() and not list(tmp_path.glob("*.unverified"))
+    js = tmp_path / "in.json"
+    js.write_text(json.dumps(read_csv(src)))
+    assert main(["anonymize", str(js), str(tmp_path / "out.json")]) == 2
+    assert not (tmp_path / "out.json").exists() and not list(tmp_path.glob("*.unverified"))
 
 
 def test_saturated_domains_and_order():

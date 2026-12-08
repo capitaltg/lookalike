@@ -12,17 +12,20 @@ What the output looks like:
   must differ from the input's;
 - a member that is not a data file stops the run unless it is named by
   ``copy`` (passed through byte for byte) or ``skip`` (left out);
-- every data file is verified in memory before any of the output is written;
-  the output is then read back from disk, taken apart again by separate code
+- every data file is verified before any of the output can be seen; the
+  output is then read back from disk, taken apart again by separate code
   and must hold exactly the verified content, or it never appears.
 
-Everything is held in memory: decrypted or decompressed originals are never
-written to disk.
+CSV and JSON Lines files (alone or in a directory, behind any compression or
+encryption) are read and written as streams and may be of any size; see
+``lookalike.pipeline``. Archives, JSON and Parquet are held in memory.
+Decrypted or decompressed originals are never written to disk either way.
 """
 
 from __future__ import annotations
 
 import bz2
+import contextlib
 import dataclasses
 import fnmatch
 import gzip
@@ -36,6 +39,7 @@ import secrets
 import shutil
 import stat
 import tarfile
+import threading
 import time
 import zipfile
 import zlib
@@ -43,10 +47,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from . import secretref
+from . import pipeline, secretref, streams
 from .core import Options, anonymize, make_plans, null_test, selector
 from .gpg import Gpg, GpgError, key_ids
-from .io import EXTENSIONS, FORMATS, Dataset, dumps, guess_format, loads
+from .io import EXTENSIONS, FORMATS, STREAMED, Dataset, dumps, guess_format, loads
+from .streams import Digest, Spool, Unpacker, buffered, deflating, hasher, inflating
 from .verify import verify
 
 COMPRESSION = {".gz": "gz", ".bz2": "bz2", ".xz": "xz"}
@@ -57,6 +62,7 @@ MAX_DEPTH = 8
 MAX_MEMBERS = 100_000  # archive members inside one input file, nested archives included
 DEFAULT_MAX_BYTES = 1 << 30
 CHUNK = 1 << 20
+SMALL = 16 << 20  # a streamed file whose content is no larger than this is read once and kept in memory
 
 Loc = tuple  # member names from the top down; () for a single file
 Opener = Callable[[bytes, str, "int | None"], bytes]  # (ciphertext, label, size limit) -> plaintext
@@ -76,7 +82,10 @@ class Access:
     encrypt_key: str | None = None
     copy: list[str] = field(default_factory=list)
     skip: list[str] = field(default_factory=list)
+    # How much of one input file (with everything it expands to) may be held in memory.
     max_bytes: int = DEFAULT_MAX_BYTES
+    # The same allowance for a file that is read as a stream and never held whole; None is no limit.
+    max_stream_bytes: int | None = None
 
 
 # --------------------------------------------------------------------------
@@ -189,6 +198,7 @@ class Budget:
     def __init__(self, limit: int | None):
         self.limit = self.left = limit
         self.members = 0
+        self._lock = threading.Lock()  # a stream's layers are read by more than one thread
 
     def member(self, label: str) -> None:
         """Count one archive member: entries cost time and memory even when they are empty."""
@@ -198,7 +208,8 @@ class Budget:
 
     def spend(self, n: int, label: str) -> None:
         if self.left is not None:
-            self.left -= n
+            with self._lock:
+                self.left -= n
             if self.left < 0:
                 raise ValueError(
                     f"{label}: needs more than the {self.limit >> 20} MiB that --max-size allows "
@@ -361,6 +372,7 @@ class Crypto:
         self.sealed_count = 0
         self.opened_output = 0  # encrypted layers of an earlier run's output that were opened (verify)
         self._sealed: dict[str, bytes] = {}  # ciphertext digest -> what was encrypted (public-key output)
+        self._sealed_streams: dict[str, str] = {}  # the same for streams: -> digest of the content inside
         self._gpg: Gpg | None = None
         self._home: Path | None = None  # None: the user's own keyring
         self._out_home: Path | None = None
@@ -466,11 +478,371 @@ class Crypto:
             raise ValueError(f"{label}: is not encrypted to the key given as --encrypt-key and to that key alone")
         return got.data
 
+    # -- the same, for files that are streamed --------------------------------
+
+    def read_stream(self, src, label: str, again: Callable | None = None):
+        """Decrypt a layer of the input as it is read. (``again`` gives the encrypted layer once more.)"""
+        return self.gpg.decrypt_stream(src, self.passphrase, self._home, label)
+
+    def open_stream(self, src, label: str, again: Callable | None = None):
+        """``open`` for a stream. That the output key cannot open the input is known only at its end."""
+
+        def check(d) -> None:
+            if d.keys & self._out_ids:
+                raise ValueError(f"{label}: is encrypted to the key given as --encrypt-key. {_DIFFERENT}")
+            if d.hidden and self._out_ids:
+                raise ValueError(
+                    f"{label}: has hidden recipients, so it cannot be shown that the key given as "
+                    f"--encrypt-key is not one of them. {_DIFFERENT}"
+                )
+
+        return _Ended(self.read_stream(src, label), check)
+
+    def refuse_shared_passphrase(self, src, label: str) -> None:
+        """Stop if the output passphrase opens the encrypted input read from ``src``."""
+        if self.out_passphrase is not None and self.gpg.opens_stream(src, self.out_passphrase, self._empty()):
+            raise ValueError(f"{label}: the --encrypt-passphrase also opens the input. {_DIFFERENT}")
+
+    def seal_stream(self, down, armor: bool, inner: list[Layer], label: str):
+        """Something to write a layer of the output to; it reaches ``down`` encrypted."""
+        self.sealed_count += 1
+        if self._recipients:
+            return _Sealing(self, down, armor, inner, label)
+        return self.gpg.encrypt_stream(down.write, self._empty(), passphrase=self.out_passphrase, armor=armor)
+
+    def content_digest(self, name: str, stream, label: str) -> str:
+        """Take a file this run wrote apart, as its ``name`` says, and return a digest of the data file inside.
+
+        Output encrypted to a public key cannot be decrypted here: its bytes
+        are matched against the ciphertext this run produced, whose content
+        was taken apart, by the code used here, on its way into gpg."""
+        _, layers, _ = peel(name)
+        opened: list = []
+        try:
+            for layer in layers:
+                if not layer.encrypted:
+                    stream = buffered(inflating(layer.kind, stream, label))
+                elif self.out_passphrase is not None:
+                    opened.append(self.gpg.decrypt_stream(stream, self.out_passphrase, self._empty(), label))
+                    stream = buffered(opened[-1].read)
+                else:
+                    found = self._sealed_streams.get(_digest_of(stream))
+                    if found is None:
+                        raise ValueError(f"{label}: the encrypted data on disk is not what was written")
+                    return found
+            return _digest_of(stream)
+        finally:
+            for d in opened:
+                d.close()
+
+    def read_output_stream(self, src, label: str, again: Callable | None = None):
+        """``read_output`` for a stream."""
+        if not self.encrypting:
+            raise ValueError(
+                f"{label}: the anonymized copy is encrypted; name what opens it with "
+                "--encrypt-passphrase or --encrypt-key (the key that protects the original must not)"
+            )
+        self.opened_output += 1
+        if self.out_passphrase is not None:
+            return self.gpg.decrypt_stream(src, self.out_passphrase, self._empty(), label)
+        d = self.gpg.decrypt_stream(src, self.passphrase, self._home, label)
+        if self._home is not None and again is not None:
+            # Not something --key opens? The output key may be in the verifier's own keyring,
+            # which gpg unlocks its usual way (--passphrase belongs to --key).
+            d = _Fallback(d, lambda: self.gpg.decrypt_stream(again(), None, None, label))
+
+        def check(d) -> None:
+            if d.hidden or not (d.keys & self._out_ids) or d.keys - self._out_ids:
+                raise ValueError(f"{label}: is not encrypted to the key given as --encrypt-key and to that key alone")
+
+        return _Ended(d, check)
+
     def close(self) -> None:
         """Delete the temporary keyrings. Raises if one could not be deleted; may be called again."""
         self._sealed.clear()
         if self._gpg is not None:
             self._gpg.close()
+
+
+def _digest_of(stream) -> str:
+    h = hasher()
+    while chunk := stream.read(CHUNK):
+        h.update(chunk)
+    return h.hexdigest()
+
+
+class _Ended:
+    """A decrypting stream with one more check to pass once it has ended well."""
+
+    def __init__(self, d, check: Callable):
+        self._d, self._check, self._state = d, check, None
+
+    def read(self, n: int = -1) -> bytes:
+        if isinstance(self._state, BaseException):
+            raise self._state
+        data = self._d.read(n)
+        if not data and self._state is None:
+            try:
+                self._check(self._d)
+                self._state = True
+            except BaseException as e:
+                self._state = e
+                raise
+        return data
+
+    def close(self) -> None:
+        self._d.close()
+
+
+class _Fallback:
+    """A decrypting stream, and another to use instead if the first cannot open the message at all."""
+
+    def __init__(self, first, second: Callable):
+        self._d, self._second, self._started = first, second, False
+
+    keys = property(lambda self: self._d.keys)
+    hidden = property(lambda self: self._d.hidden)
+
+    def read(self, n: int = -1) -> bytes:
+        if self._started or self._second is None:
+            return self._d.read(n)
+        try:
+            data = self._d.read(n)
+        except GpgError:
+            self._d.close()
+            self._d, self._second = self._second(), None
+            return self._d.read(n)
+        self._started = True
+        return data
+
+    def close(self) -> None:
+        self._d.close()
+
+
+class _Sealing:
+    """Encrypts a stream to the output's public key.
+
+    Nothing here can decrypt the result, so two things are noted on the way:
+    a digest of the ciphertext, and a digest of the data file inside what is
+    being encrypted, found by taking the plaintext apart with the reading code
+    as it goes by. The read-back then only has to recognise the ciphertext.
+    """
+
+    def __init__(self, crypto: Crypto, down, armor: bool, inner: list[Layer], label: str):
+        self._crypto, self._cipher = crypto, hasher()
+
+        def out(chunk: bytes) -> None:
+            self._cipher.update(chunk)
+            down.write(chunk)
+
+        self._enc = crypto.gpg.encrypt_stream(out, crypto._out_home, recipients=crypto._recipients, armor=armor)
+        # ``inner`` are the layers inside this one, outermost first. A layer that is itself
+        # encrypted is recognised by its ciphertext, like this one will be.
+        self._end = Digest()
+        self._nested = False
+        chain = self._end
+        for i, layer in enumerate(inner):
+            if layer.encrypted:
+                inner, self._nested = inner[:i], True
+                break
+        for layer in reversed(inner):
+            chain = Unpacker(layer.kind, chain, label)
+        self._shadow = chain
+
+    def write(self, data: bytes) -> None:
+        self._shadow.write(data)
+        self._enc.write(data)
+
+    def close(self) -> None:
+        self._enc.close()
+        self._shadow.close()
+        inside = self._end.hash.hexdigest()
+        if self._nested:  # what was unpacked is the ciphertext of the next layer in
+            inside = self._crypto._sealed_streams[inside]
+        self._crypto._sealed_streams[self._cipher.hexdigest()] = inside
+
+    def abort(self) -> None:
+        self._enc.abort()
+
+
+# --------------------------------------------------------------------------
+# streams: a data file behind its layers, read or written a piece at a time
+
+
+class _Opened:
+    """One reading of a ``Source``: the ``stream`` of the data file's content."""
+
+    def __init__(self, stream, hash, part: Callable[[], float | None] = lambda: None):
+        self.stream, self._hash = stream, hash
+        self.part = part  # how much of the file has been read so far (0 to 1), when that can be told
+
+    def finish(self) -> None:
+        """Read to the end, which is where each layer says whether it was whole and genuine."""
+        while self.stream.read(CHUNK):
+            pass
+
+    def digest(self) -> str:
+        return self._hash.hexdigest()
+
+
+class Source:
+    """The content of one data file behind its compression and encryption layers.
+
+    It can be read more than once, from the start each time, and is never held
+    whole. ``opener(stream, label, again)`` decrypts an encrypted layer read
+    from ``stream``; ``again()`` gives it that layer once more, from the start.
+    """
+
+    def __init__(
+        self,
+        raw: Callable[[], object],
+        layers: list[Layer],
+        label: str,
+        opener: Callable | None = None,
+        limit: int | None = None,
+        max_line: int | None = None,
+    ):
+        self.raw, self.layers, self.label, self.opener = raw, layers, label, opener
+        self.limit, self.max_line = limit, max_line
+        self._small: bytes | None = None  # the content, once it has been read whole and found small
+
+    @contextlib.contextmanager
+    def open(self, upto: int | None = None) -> Iterator[_Opened]:
+        """The content, or with ``upto`` what is under the first ``upto`` layers (still to be decrypted)."""
+        budget, label = Budget(self.limit), self.label
+
+        def spend(n: int) -> None:
+            budget.spend(n, label)
+
+        if upto is None and self._small is not None:
+            hash = hasher()
+            yield _Opened(buffered(io.BytesIO(self._small).read, hash=hash), hash)
+            return
+        with contextlib.ExitStack() as stack:
+            f = stack.enter_context(self.raw())
+            try:
+                size = os.fstat(f.fileno()).st_size
+            except (AttributeError, OSError, ValueError):
+                size = 0
+            taken = 0
+
+            def raw_read(n: int) -> bytes:
+                nonlocal taken
+                data = f.read(n)
+                taken += len(data)
+                return data
+
+            def part() -> float | None:
+                return min(1.0, taken / size) if size and taken else None
+
+            stream = buffered(raw_read, spend)
+            for i, layer in enumerate(self.layers[:upto]):
+                if layer.encrypted:
+                    d = self.opener(stream, label, lambda i=i: stack.enter_context(self.open(upto=i)).stream)
+                    stack.callback(d.close)
+                    stream = buffered(d.read, spend)
+                else:
+                    stream = buffered(inflating(layer.kind, stream, label), spend)
+            hash = hasher()
+            read = self._guarded(stream.read1) if upto is None and self.max_line is not None else stream.read1
+            if upto is not None:
+                yield _Opened(buffered(read, hash=hash), hash)
+                return
+            # A small file is kept (in memory) once it has been read to its end, so that the
+            # readings that follow need not decrypt and decompress it again.
+            parts: list[bytes] | None = []
+            held, ended = 0, False
+
+            def keeping(n: int) -> bytes:
+                nonlocal parts, held, ended
+                data = read(n)
+                if not data:
+                    ended = True
+                elif parts is not None:
+                    parts.append(data)
+                    held += len(data)
+                    if held > SMALL:
+                        parts = None
+                return data
+
+            yield _Opened(buffered(keeping, hash=hash), hash, part)
+            if ended and parts is not None:
+                self._small = b"".join(parts)
+
+    def _guarded(self, read: Callable[[int], bytes]) -> Callable[[int], bytes]:
+        """A line is the least that is held at once, so one line may not be longer than what may be held."""
+        limit, label, run = self.max_line, self.label, 0
+
+        def guarded(n: int) -> bytes:
+            nonlocal run
+            data = read(n)
+            last = max(data.rfind(b"\n"), data.rfind(b"\r"))
+            if last < 0:
+                longest = run = run + len(data)
+            else:
+                ends = [i for i in (data.find(b"\n"), data.find(b"\r")) if i >= 0]
+                longest, run = run + min(ends), len(data) - 1 - last  # the line that ends here; the one that starts
+                if limit < len(data):  # and the lines that lie wholly within this piece
+                    longest = max(longest, max(map(len, data[: last + 1].splitlines()), default=0))
+                longest = max(longest, run)
+            if longest > limit:
+                raise ValueError(
+                    f"{label}: holds a line longer than the {limit >> 20} MiB that may be held in memory at once; "
+                    "raise --max-size if that is expected"
+                )
+            return data
+
+        return guarded
+
+    def check_keys(self, crypto: "Crypto") -> None:
+        """Before anything else is done: the output passphrase must not open any encrypted layer of the input."""
+        if crypto.out_passphrase is None:
+            return
+        for i, layer in enumerate(self.layers):
+            if layer.encrypted:
+                with self.open(upto=i) as f:
+                    crypto.refuse_shared_passphrase(f.stream, self.label)
+
+
+class Sink:
+    """Where the bytes of an anonymized data file go: through the output's
+    compression and encryption layers into a ``Spool``."""
+
+    def __init__(self, out_layers: list[Layer], crypto: "Crypto", open_file: Callable | None, label: str, keep="default"):
+        self.spool = Spool(open_file, streams.SPOOL if keep == "default" else keep)
+        self._stages: list = []  # from the data file outwards
+        down = self.spool
+        for i, layer in enumerate(out_layers):  # outermost first
+            if layer.encrypted:
+                down = crypto.seal_stream(down, layer.armor, out_layers[i + 1 :], label)
+            else:
+                down = deflating(layer.kind, down)
+            self._stages.insert(0, down)
+        self.write = down.write
+        self._closed = False
+
+    def close(self) -> None:
+        """Finish every layer: after this the spool holds the whole file."""
+        for stage in self._stages:
+            stage.close()
+        self._closed = True  # (not before: a layer that fails to finish leaves the ones outside it to ``abort``)
+
+    def abort(self) -> None:
+        """Stop without finishing (nothing written so far is to be used). Does nothing after ``close``."""
+        failed: BaseException | None = None
+        if not self._closed:
+            self._closed = True
+            for stage in self._stages:  # every one of them, whatever happens to another
+                if hasattr(stage, "abort"):
+                    try:
+                        stage.abort()
+                    except Exception as e:
+                        failed = failed or e
+        try:
+            self.spool.close()
+        finally:
+            if failed is not None:
+                raise failed
 
 
 # --------------------------------------------------------------------------
@@ -484,6 +856,25 @@ class Leaf:
     fmt: str | None  # data format, or None when it is not a data file
     data: bytes
     raw: bool = False  # passed through unopened (copy)
+    source: Source | None = None  # set, with no ``data``, for a file that is read as a stream
+
+    def content(self) -> Source:
+        """The data file's content as a stream, wherever it is held."""
+        data = self.data
+        return self.source or Source(lambda: io.BytesIO(data), [], show(self.loc) or self.name)
+
+
+@dataclass
+class Streams:
+    """How ``tree_leaves`` reads the files it does not hold in memory."""
+
+    opener: Callable  # (stream, label, again) -> a decrypting stream
+    limit: int | None  # bytes one reading of a file may take, layers added up
+    max_line: int | None
+
+    def source(self, path: Path, name: str, label: str) -> Source:
+        _, layers, _ = peel(name)
+        return Source(lambda: open(path, "rb"), layers, label, self.opener, self.limit, self.max_line)
 
 
 def leaves(
@@ -568,15 +959,55 @@ def _read_file(p: Path, budget: Budget) -> bytes:
 def stage_file(dst: Path) -> tuple[int, Path]:
     """Create a file beside ``dst`` under a name nothing else has, and return it open.
 
-    It is created the ordinary way, so it has the permissions any new file gets."""
+    Only its owner can read it: what goes into it may not have been verified yet.
+    ``publish`` gives it the permissions of the file it becomes."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
     for _ in range(100):
         tmp = dst.parent / f"{dst.name}.{secrets.token_hex(4)}.unverified"
         try:
-            return os.open(tmp, flags, 0o666), tmp
+            return os.open(tmp, flags, 0o600), tmp
         except FileExistsError:
             continue
     raise FileExistsError(f"cannot find an unused temporary name beside {dst}")
+
+
+def _ordinary_mode(beside: Path, directory: bool) -> int:
+    """The permissions a file or directory gets when it is made the ordinary way next to ``beside``.
+
+    Found by making one: what it gets depends on the umask and on what the folder hands down, and
+    the umask can only be read by changing it, for every thread at once."""
+    for _ in range(100):
+        probe = beside.parent / f"{beside.name}.{secrets.token_hex(4)}.unverified"
+        try:
+            if directory:
+                os.mkdir(probe)
+            else:
+                os.close(os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666))
+        except FileExistsError:
+            continue
+        try:
+            return stat.S_IMODE(os.stat(probe).st_mode)
+        finally:
+            os.rmdir(probe) if directory else os.unlink(probe)
+    raise FileExistsError(f"cannot find an unused temporary name beside {beside}")
+
+
+def publish(tmp: Path, dst: Path) -> None:
+    """Let a staged file or directory, verified by now, take the output name, with the
+    permissions of what it replaces, or else those any new file or directory gets."""
+    if not tmp.is_dir() and dst.exists():
+        mode = stat.S_IMODE(dst.stat().st_mode)
+    else:
+        mode = _ordinary_mode(dst, tmp.is_dir())
+    os.chmod(tmp, mode)
+    os.replace(tmp, dst)
+
+
+def streamed(name: str, fmt: str | None = None) -> str | None:
+    """The format of a file that is read as a stream (CSV or JSON Lines, not an archive), else None."""
+    base, _, implied = peel(name)
+    kind = kind_of(base, implied, fmt)
+    return kind if kind in STREAMED else None
 
 
 def tree_leaves(
@@ -586,9 +1017,16 @@ def tree_leaves(
     limit: int | None,
     classify: Callable[[Loc], str | None] = lambda loc: None,
     fmt: str | None = None,
+    streams: Streams | None = None,
 ) -> Iterator[Leaf]:
-    """``leaves`` for a file, or for every file of a directory (each with its own size budget)."""
+    """``leaves`` for a file, or for every file of a directory (each with its own size budget).
+
+    With ``streams``, a CSV or JSON Lines file is not read here: its leaf has a
+    ``source`` to read it from, and no ``data``."""
     if not path.is_dir():
+        if streams and (kind := streamed(path.name, fmt)):
+            yield Leaf((), peel(path.name)[0], kind, b"", source=streams.source(path, path.name, path.name))
+            return
         budget = Budget(limit)
         yield from leaves(path.name, _read_file(path, budget), opener=opener, budget=budget, classify=classify, fmt=fmt)
         return
@@ -598,6 +1036,10 @@ def tree_leaves(
             continue
         if problem:
             raise _unsupported((rel,), problem)
+        if streams and what != "copy" and (kind := streamed(rel)):
+            _refuse_mac_metadata((rel,))
+            yield Leaf((rel,), peel(rel)[0], kind, b"", source=streams.source(p, rel, rel))
+            continue
         budget = Budget(limit)
         data = _read_file(p, budget)
         if what == "copy":
@@ -692,6 +1134,7 @@ def _report(
 class _Run:
     def __init__(self, opts: Options, access: Access, delimiter: str | None):
         self.opts, self.delimiter, self.limit = opts, delimiter, access.max_bytes
+        self.stream_limit = access.max_stream_bytes
         self.copy, self.skip = matcher(access.copy), matcher(access.skip)
         self.crypto = Crypto(access)
         self.budget = Budget(self.limit)
@@ -758,7 +1201,33 @@ class _Run:
             out = self.crypto.seal(out, layer.armor) if layer.encrypted else deflate(layer.kind, out)
         return out
 
+    def _streams(self, fmt: str | None) -> bool:
+        """Whether a data file of this format is taken through as a stream (rows cannot be shuffled that way)."""
+        return fmt in STREAMED and not self.opts.shuffle_rows
+
+    def _stream(self, source: Source, sink: Sink, fmt: str, base: str, label: str, dst: Loc) -> bool:
+        """Anonymize one data file from ``source`` into ``sink``, verifying what is written. True if it passed."""
+        source.check_keys(self.crypto)
+        report, digest = pipeline.anonymize(source, sink.write, fmt, base, label, self.opts, self.delimiter)
+        _put(self.files, label, report)
+        self.failures += not report["passed"]
+        if not report["passed"]:
+            sink.abort()
+            return False
+        sink.close()
+        self.expect[dst] = (label, digest, False)
+        return True
+
     def _data(self, fmt: str, data: bytes, dst: Loc, base: str, label: str) -> bytes:
+        if self._streams(fmt):  # the same code that handles a file too large to hold
+            sink = Sink([], self.crypto, None, label, keep=None)
+            if not self._stream(Source(lambda: io.BytesIO(data), [], label), sink, fmt, base, label, dst):
+                return b""
+            out = sink.spool.getvalue()
+            if not hmac.compare_digest(sink.spool.hash.hexdigest(), self.expect[dst][1]):
+                raise ValueError(f"{label}: what was produced is not what was verified")
+            self.expect[dst] = (label, _sha(out), False)
+            return out
         ds = loads(data, fmt, self.delimiter, name=base, label=label)
         opts = dataclasses.replace(self.opts, int_limits=ds.meta.get("int_limits", {}))
         records, plans, order = anonymize(ds.records, opts)
@@ -817,6 +1286,25 @@ class _Run:
         exp = self.expect.get(loc)
         return "copy" if exp is not None and exp[2] else None
 
+    def _read_back_stream(self, name: str, path: Path, written: str, loc: Loc = ()) -> None:
+        """``_read_back`` for a streamed file: ``written`` is the digest of the bytes sent to ``path``."""
+        label = show(loc) or name
+        on_disk = hasher()
+        with open(path, "rb") as f:
+            stream = buffered(f.read, hash=on_disk)
+            digest = self.crypto.content_digest(name, stream, label)
+            while stream.read(CHUNK):
+                pass
+        if not hmac.compare_digest(on_disk.hexdigest(), written):
+            self.issues.append(f"{label}: the file on disk is not what was written")
+        exp = self.expect.get(loc)
+        if exp is None or loc in self.seen:
+            self.issues.append(f"{label}: not expected in the output")
+            return
+        self.seen.add(loc)
+        if exp[2] or not hmac.compare_digest(digest, exp[1]):
+            self.issues.append(f"{exp[0]}: what was written is not what was verified")
+
     def _read_back(self, name: str, data: bytes, written: bytes, loc: Loc = ()) -> None:
         """``data`` is what the disk gave back for the ``written`` bytes."""
         if not hmac.compare_digest(_sha(data), _sha(written)):
@@ -871,6 +1359,8 @@ class _Run:
         self.single = kind not in archives
         if self.single:
             self._must_encrypt(any(x.encrypted for x in out_layers))
+        if self._streams(kind):
+            return self._file_stream(src, dst, kind, base, layers, out_layers)
         data = _read_file(src, self.budget)
         out = self._stack(base, implied, layers, out_layers, data, (), (), fmt, 0, label=src.name)
         del data
@@ -886,12 +1376,72 @@ class _Run:
             self._read_back(dst.name, tmp.read_bytes(), out)
             del out
             if self._publishable():
-                if dst.exists():
-                    os.chmod(tmp, stat.S_IMODE(dst.stat().st_mode))
-                os.replace(tmp, dst)
+                publish(tmp, dst)
         finally:
             if os.path.lexists(tmp):
                 os.unlink(tmp)
+
+    def _source(self, path: Path, layers: list[Layer], label: str) -> Source:
+        return Source(lambda: open(path, "rb"), layers, label, self.crypto.open_stream, self.stream_limit, self.limit)
+
+    def _file_stream(self, src: Path, dst: Path, fmt: str, base: str, layers: list[Layer], out_layers: list[Layer]) -> None:
+        """``file`` for CSV and JSON Lines: read twice as a stream, never held whole."""
+        staged: list[Path] = []
+
+        def open_file():
+            fd, tmp = stage_file(dst)
+            staged.append(tmp)
+            return os.fdopen(fd, "wb")
+
+        # Output small enough to hold is not written anywhere until it has passed; a larger one
+        # goes to a file beside the destination under a name nothing else has. Either way that
+        # file is read back from disk and checked before it is allowed to take the output name.
+        sink = Sink(out_layers, self.crypto, open_file, src.name)
+        try:
+            if not self._stream(self._source(src, layers, src.name), sink, fmt, base, src.name, ()):
+                return
+            self._must_encrypt(bool(self.crypto.sealed_count))
+            sink.spool.commit()
+            tmp = staged[0]
+            self._read_back_stream(dst.name, tmp, sink.spool.hash.hexdigest())
+            if self._publishable():
+                publish(tmp, dst)
+        finally:
+            try:
+                sink.abort()
+            finally:
+                for tmp in staged:
+                    if os.path.lexists(tmp):
+                        os.unlink(tmp)
+
+    def _member_stream(self, rel: str, p: Path, tmp: Path, names: dict, written: set[str]) -> bool:
+        """A CSV or JSON Lines file of a directory, as a stream. False if ``rel`` is not one."""
+        base, layers, implied = peel(rel)
+        fmt = kind_of(base, implied)
+        if self.copy((rel,)) or not self._streams(fmt):
+            return False
+        _refuse_mac_metadata((rel,))
+        out_layers = [x for x in layers if not x.encrypted or self.crypto.encrypting]
+        out_name = base + "".join(x.suffix for x in reversed(out_layers))
+        self._claim(names, out_name, rel)
+        target = tmp / out_name
+
+        def open_file():
+            if target.exists():  # names that differ only in case, on a file system that does not tell them apart
+                raise ValueError(f"{rel} would overwrite another output file, {out_name}")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            return open(target, "xb")
+
+        sink = Sink(out_layers, self.crypto, open_file, rel)
+        try:
+            if self._stream(self._source(p, layers, rel), sink, fmt, base, rel, (out_name,)):
+                sink.spool.commit()
+                where = target.relative_to(tmp).as_posix()
+                written.add(where)
+                self._read_back_stream(target.name, target, sink.spool.hash.hexdigest(), (where,))
+        finally:
+            sink.abort()
+        return True
 
     def directory(self, src: Path, dst: Path) -> None:
         if dst.exists():
@@ -900,7 +1450,11 @@ class _Run:
         if s == d or s in d.parents or d in s.parents:
             raise ValueError("the output directory must not be inside the input directory, or the other way round")
         tmp = dst.parent / f"{dst.name}.{secrets.token_hex(4)}.unverified"
-        os.mkdir(tmp)  # fails if the name is taken; an ordinary directory, like the output it becomes
+        # Fails if the name is taken. Only its owner can look inside until it is published: files
+        # too large to hold are written there before the verdict on them is in. (Not on Windows,
+        # where that would stay with the directory once it has its name: there it has, from the
+        # start, the permissions its folder hands down.)
+        os.mkdir(tmp) if os.name == "nt" else os.mkdir(tmp, 0o700)
         try:
             names: dict[str, tuple[str, bool]] = {}
             written: set[str] = set()
@@ -910,6 +1464,8 @@ class _Run:
                     continue
                 if problem:
                     raise _unsupported((rel,), problem)
+                if self._member_stream(rel, p, tmp, names, written):
+                    continue
                 self.budget = Budget(self.limit)  # each file of a directory is taken apart on its own
                 failures = self.failures
                 out_name, out = self._member(rel, _read_file(p, self.budget), (), (), 1, False)
@@ -929,7 +1485,7 @@ class _Run:
             if {rel for rel, _, _ in _dir_files(tmp)} != written:
                 self.issues.append("the output directory does not hold exactly the files that were written")
             if not self.failures and self._publishable():
-                os.rename(tmp, dst)
+                publish(tmp, dst)
         finally:
             if tmp.exists():
                 shutil.rmtree(tmp)
@@ -1005,6 +1561,7 @@ def verify_paths(
         for leaf in tree_leaves(
             Path(original), opener=crypto.open, limit=access.max_bytes, fmt=fmt,
             classify=lambda loc: "skip" if skip(loc) else "copy" if copy(loc) else None,
+            streams=Streams(crypto.open_stream, access.max_stream_bytes, access.max_bytes),
         ):  # fmt: skip
             single = single and not leaf.loc
             label = show(leaf.loc) or Path(original).name
@@ -1024,6 +1581,7 @@ def verify_paths(
         for other in tree_leaves(
             Path(anonymized), opener=crypto.read_output, limit=access.max_bytes,
             classify=lambda loc: "copy" if loc in mine and mine[loc].raw else None,
+            streams=Streams(crypto.read_output_stream, access.max_stream_bytes, access.max_bytes),
         ):  # fmt: skip
             leaf = mine.get(other.loc)
             if leaf is None:
@@ -1034,9 +1592,20 @@ def verify_paths(
                 found.add(other.loc)
                 if not other.raw or not hmac.compare_digest(_sha(other.data), _sha(leaf.data)):
                     issues.append(f"{name_of(other.loc)}: the copy differs from the original")
+            elif leaf.fmt in STREAMED:
+                found.add(other.loc)
+                label = name_of(other.loc)
+                if leaf.source is not None:
+                    leaf.source.check_keys(crypto)
+                report = pipeline.verify(
+                    leaf.content(), other.content(), leaf.fmt, leaf.name, label, opts, delimiter, aligned
+                )
+                _put(files, label, report)
             else:
                 found.add(other.loc)
                 label = name_of(other.loc)
+                if other.source is not None:  # the copy is named as a CSV or JSON Lines file and the original is not
+                    raise ValueError(f"{label}: the anonymized copy is not the kind of file the original is")
                 ds = loads(leaf.data, leaf.fmt, delimiter, name=leaf.name, label=label)
                 report = check_data(
                     ds, other.data, make_plans(ds.records, opts), opts, aligned=aligned, label=f"{label} (anonymized)",
@@ -1073,12 +1642,15 @@ def inspect_path(
         for leaf in tree_leaves(
             path, opener=crypto.read, limit=access.max_bytes, fmt=fmt,
             classify=lambda loc: "skip" if skip(loc) else "copy" if copy(loc) else None,
+            streams=Streams(crypto.read_stream, access.max_stream_bytes, access.max_bytes),
         ):  # fmt: skip
             label = show(leaf.loc) or path.name
             if leaf.raw:
                 out.append((label, "copied unchanged (--copy)"))
             elif leaf.fmt is None and leaf.loc:
                 out.append((label, "not a data file: needs --copy or --skip"))
+            elif leaf.fmt in STREAMED:
+                out.append((label, pipeline.plans_of(leaf.content(), leaf.fmt, leaf.name, label, delimiter, opts)))
             else:
                 ds = loads(leaf.data, leaf.fmt or guess_format(leaf.name), delimiter, name=leaf.name, label=label)
                 out.append((label, make_plans(ds.records, opts)))

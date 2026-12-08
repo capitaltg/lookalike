@@ -8,13 +8,18 @@ by anyone who holds both.
 ## When it runs
 
 - **Automatically, in `anonymize`, twice.** First, the exact bytes of each
-  anonymized file are parsed again and checked against the original, in
-  memory. If a file fails, nothing is written, not even temporarily, and the
-  exit code is `2`. Then the output is written under a temporary name ending
-  in `.unverified`, read back from disk, and taken apart the way a recipient
-  would: decompressed and opened member by member. Every member must be
-  there, with exactly the content that was verified, and nothing else. Only
-  then is the output given its name.
+  anonymized file are parsed again and checked against the original. If a
+  file fails, no output is left and the exit code is `2`. Then the output,
+  written under a temporary name ending in `.unverified`, is read back from
+  disk and taken apart the way a recipient would: decompressed and opened
+  member by member. Every member must be there, with exactly the content
+  that was verified, and nothing else. Only then is the output given its
+  name.
+
+  Output of up to 32 MiB is checked in memory before anything is written,
+  not even temporarily. Larger output is written to the `.unverified` file
+  while it is being checked, and that file is deleted if the check fails.
+  See [Large files](large-files.md).
 
   Output encrypted with a passphrase is decrypted for the read-back. Output
   encrypted to a public key cannot be (there is no private key), so the
@@ -89,10 +94,11 @@ Per column:
 | `frequency_distribution_match` | Value counts are the same before and after |
 | `one_to_one` | Originals and fakes pair up exactly |
 | `unchanged_cells` | Cells still holding their original value (must be 0) |
-| `output_values_seen_in_original` | Output values that also occur among the column's originals |
+| `output_values_seen_in_original` | Output values that also occur among the column's originals. `null` (not counted) for a large column of a type where this is allowed |
 | `strict` | Whether the previous count must be 0 for this type |
 | `low_entropy_cells` | Boolean cells, exempt from the changed check |
 | `null_token_cells` | Cells such as `NA` that were treated as blank |
+| `large` | Present and `true` when the column has more than a million different values and was checked in bounded memory. See [Large files](large-files.md) |
 | `passed`, `issues` | Result for this column |
 
 Example:

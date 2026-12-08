@@ -126,20 +126,29 @@ def parse_iso(s: str) -> datetime | None:
     m = ISO_DT.fullmatch(s)
     if not m:
         return None
+    day, hour, minute, second, fraction = m.group(1, 3, 4, 5, 6)
     try:
-        day = datetime.strptime(m.group(1), "%Y-%m-%d")
-        micro = int((m.group(6) or "0")[:6].ljust(6, "0"))
-        return day.replace(
-            hour=int(m.group(3)),
-            minute=int(m.group(4)),
-            second=int(m.group(5) or 0),
-            microsecond=micro,
+        return datetime(
+            int(day[:4]),
+            int(day[5:7]),
+            int(day[8:]),
+            int(hour),
+            int(minute),
+            int(second or 0),
+            int((fraction or "0")[:6].ljust(6, "0")),
         )
     except ValueError:
         return None
 
 
 def parse_strptime(s: str, fmt: str) -> datetime | None:
+    if fmt == "%Y-%m-%d" and len(s) == 10 and s[4] == "-" == s[7]:  # the usual case, read directly
+        year, month, day = s[:4], s[5:7], s[8:]
+        if s.isascii() and year.isdigit() and month.isdigit() and day.isdigit():  # (int() also takes "+1", " 1", "١")
+            try:
+                return datetime(int(year), int(month), int(day))
+            except ValueError:
+                pass
     try:
         return datetime.strptime(s, fmt)
     except ValueError:

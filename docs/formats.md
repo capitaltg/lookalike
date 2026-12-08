@@ -16,8 +16,9 @@ encrypted (`.gpg`, `.pgp`, `.asc`), or sit inside a `.zip` or `.tar` archive
 or a directory. See
 [Compressed, encrypted and archived files](archives-and-encryption.md).
 
-The whole file is loaded into memory, so it needs to fit comfortably in RAM.
-As a guide, a 200,000-row, five-column CSV takes about 20 seconds.
+CSV, TSV and JSON Lines files are read as a stream and can be of any size.
+JSON and Parquet files are loaded into memory, so they need to fit in RAM.
+See [Large files](large-files.md) for memory, time and disk use.
 
 ## CSV and TSV
 
