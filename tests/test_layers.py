@@ -383,8 +383,17 @@ def test_second_review_findings_without_gpg(tmp_path, capsys, monkeypatch):
     # the size limit holds for what is actually read, not for what the file system says the size is
     if os.path.exists("/dev/zero"):
         out = tmp_path / "zero.csv"
-        assert main(["anonymize", "/dev/zero", str(out), "--format", "csv", "--max-size", "1"]) == 1
+        assert main(["anonymize", "/dev/zero", str(out), "--format", "jsonl", "--max-size", "1"]) == 1
         assert "--max-size allows" in capsys.readouterr().err and not out.exists()
+        # a CSV reader gives up sooner still, on a cell that never ends; and with no --max-size, a
+        # line that never ends stops where no more of it may be held
+        assert main(["anonymize", "/dev/zero", str(out), "--format", "csv", "--max-size", "1"]) == 1
+        assert "field limit" in capsys.readouterr().err and not out.exists()
+        monkeypatch.setattr(layers, "DEFAULT_MAX_BYTES", 1 << 20)
+        monkeypatch.setattr("lookalike.cli.DEFAULT_MAX_BYTES", 1 << 20)
+        assert main(["anonymize", "/dev/zero", str(out), "--format", "jsonl"]) == 1
+        assert "a line longer than" in capsys.readouterr().err and not out.exists() and not leftovers(tmp_path)
+        monkeypatch.undo()
 
     # a report path that is a hard link to an original: the report takes the name, the original is untouched
     folder = tmp_path / "folder"
@@ -1069,3 +1078,120 @@ def test_second_review_findings_with_gpg(tmp_path, crypt, capsys, monkeypatch):
         drop(home)
     assert main(["verify", str(src), str(dst), *key]) == 1  # to the output key, but to the input key as well
     assert "that key alone" in capsys.readouterr().err
+
+
+def test_files_too_large_to_hold_are_streamed_through_every_layer(tmp_path, crypt, capsys, monkeypatch):
+    # Nothing here fits "in memory": the content is decrypted and decompressed again for each reading,
+    # the output is staged on disk before it has passed, rows come a few at a time, and the columns
+    # have too many different values to hold.
+    import lookalike.io as lio
+    from lookalike import core, streams
+
+    monkeypatch.setattr(layers, "SMALL", 64)
+    monkeypatch.setattr(streams, "SPOOL", 512)
+    monkeypatch.setattr(lio, "CHUNK_CELLS", 60)
+    monkeypatch.setattr(core, "LARGE", 30)
+    monkeypatch.setattr(core, "SAMPLE", 25)
+    rows = "".join(f"{i},Person {i % 40},p{i}@acme.com,{'gold' if i % 3 else 'basic'}\n" for i in range(500))
+    data = ("id,name,email,plan\n" + rows).encode()
+    src = tmp_path / "in.csv.gz.gpg"
+    src.write_bytes(symmetric(crypt, gzip.compress(data)))
+    pw = ["--passphrase", "env:IN_PW"]
+
+    def check(out: bytes) -> None:
+        lines = out.decode().splitlines()
+        assert lines[0] == "id,name,email,plan" and len(lines) == 501 and b"acme.com" not in out and b"Person" not in out
+        assert len({line.split(",")[1] for line in lines[1:]}) == 40 and len({line.split(",")[0] for line in lines[1:]}) == 500
+
+    # plain output; compressed output
+    assert main(["anonymize", str(src), str(tmp_path / "o.csv"), *pw, "--report", str(tmp_path / "r.json")]) == 0
+    check((tmp_path / "o.csv").read_bytes())
+    report = json.loads((tmp_path / "r.json").read_text())
+    assert report["passed"] and report["columns"]["id"]["large"] and report["columns"]["email"]["large"]
+    assert main(["anonymize", str(src), str(tmp_path / "o.csv.xz"), *pw]) == 0
+    check(lzma.decompress((tmp_path / "o.csv.xz").read_bytes()))
+    assert main(["verify", str(src), str(tmp_path / "o.csv.xz"), *pw]) == 0
+    # output encrypted with another passphrase, and to a public key (which cannot be read back: what
+    # was verified is what went into the encryption)
+    out_pw = tmp_path / "o.csv.gz.gpg"
+    assert main(["anonymize", str(src), str(out_pw), *pw, "--encrypt-passphrase", "env:OUT_PW"]) == 0
+    check(gzip.decompress(decrypt(crypt, out_pw.read_bytes(), OUT_PW)))
+    assert main(["verify", str(src), str(out_pw), *pw, "--encrypt-passphrase", "env:OUT_PW"]) == 0
+    out_key = tmp_path / "k.csv.bz2.gpg"
+    assert main(["anonymize", str(src), str(out_key), *pw, "--encrypt-key", crypt["ref"]("out_public")]) == 0
+    check(bz2.decompress(decrypt(crypt, out_key.read_bytes())))
+    # input encrypted to a key; inspect; a wrong passphrase and a damaged file leave nothing behind
+    keyed = tmp_path / "in2.csv.gpg"
+    keyed.write_bytes(to_key(crypt, data))
+    key = ["--key", crypt["ref"]("in_private"), "--passphrase", "env:KEY_PW"]
+    assert main(["anonymize", str(keyed), str(tmp_path / "o2.csv"), *key]) == 0
+    check((tmp_path / "o2.csv").read_bytes())
+    capsys.readouterr()
+    assert main(["inspect", str(src), *pw]) == 0
+    assert "acme" not in capsys.readouterr().out
+    wrong = tmp_path / "wrong.txt"
+    wrong.write_text("not it\n")
+    assert main(["anonymize", str(src), str(tmp_path / "x.csv"), "--passphrase", f"file:{wrong}"]) == 1
+    cut = tmp_path / "cut.csv.gz.gpg"
+    cut.write_bytes(src.read_bytes()[:-200])
+    assert main(["anonymize", str(cut), str(tmp_path / "x.csv"), *pw]) == 1
+    assert not (tmp_path / "x.csv").exists() and not leftovers(tmp_path)
+    err = capsys.readouterr().err
+    assert "acme" not in err and "Person" not in err
+
+
+def test_review_a_failed_write_stops_the_encryption_instead_of_hanging(crypt):
+    # With nowhere to put its output (a full disk), gpg must be stopped: left running it stops taking
+    # input, and the writer waits for ever.
+    from lookalike.gpg import Gpg
+
+    g = Gpg()
+    failed: list = []
+
+    def full(chunk: bytes) -> None:
+        raise OSError(28, "No space left on device")
+
+    def work() -> None:
+        enc = g.encrypt_stream(full, g.new_home(), passphrase=OUT_PW.encode())
+        try:
+            for _ in range(48):  # far more than the pipes hold
+                enc.write(os.urandom(1 << 20))
+            enc.close()
+        except BaseException as e:
+            failed.append(e)
+        finally:
+            enc.abort()
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(120)
+    try:
+        assert not t.is_alive() and len(failed) == 1 and isinstance(failed[0], OSError) and failed[0].errno == 28
+    finally:
+        if not t.is_alive():
+            g.close()
+
+
+def test_review_a_directory_is_private_until_it_is_published(tmp_path, monkeypatch):
+    if os.name == "nt":
+        pytest.skip("no file modes to speak of on Windows")
+    import stat
+
+    from lookalike import streams
+
+    monkeypatch.setattr(streams, "SPOOL", 64)
+    src, dst = tmp_path / "in", tmp_path / "out"
+    src.mkdir()
+    (src / "a.csv").write_bytes(CSV)
+    seen = []
+    real = layers.publish
+
+    def publish(tmp, to):
+        seen.append(stat.S_IMODE(tmp.stat().st_mode))
+        return real(tmp, to)
+
+    monkeypatch.setattr(layers, "publish", publish)
+    assert main(["anonymize", str(src), str(dst)]) == 0
+    (tmp_path / "ordinary").mkdir()
+    assert seen == [0o700] and (dst / "a.csv").exists()
+    assert stat.S_IMODE(dst.stat().st_mode) == stat.S_IMODE((tmp_path / "ordinary").stat().st_mode)

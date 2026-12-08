@@ -53,7 +53,7 @@ Save a set of options under a name, and show what is saved. See
 | `--key REF` | Where to find the private key of an encrypted input. Default: your own gpg keyring. |
 | `--copy PATTERN` | In an archive or directory, pass matching files through unchanged. Repeatable. See [Files that are not data](archives-and-encryption.md#files-that-are-not-data). |
 | `--skip PATTERN` | In an archive or directory, leave matching files out. Repeatable. |
-| `--max-size MIB` | How much a file, plus everything it expands to when decompressed and unpacked, may take, in MiB. Default 1024. |
+| `--max-size MIB` | How much a file, plus everything it expands to when decompressed and unpacked, may take, in MiB. Default: 1024 for files that are loaded into memory (JSON, Parquet, archives); no limit for CSV and JSON Lines files, which are streamed. See [Large files](large-files.md). |
 | `--profile NAME` | Start from the options saved under `[NAME]` in the config file. See [Profiles](#profiles). |
 | `--config FILE` | Read profiles from this file instead of the default one. |
 

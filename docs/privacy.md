@@ -24,6 +24,11 @@ fake for each from the operating system's secure random source. The pairing
 is held in memory while the file is written and then discarded. It is never
 saved, and it is not computed from the original value.
 
+In a column with more than a million different values, a value that occurs
+only once is not listed: it gets its random fake when its row is written,
+and the pairing is not held at all. See
+[Large files](large-files.md#how-the-bit-tables-keep-the-guarantees).
+
 This is different from hashing or encrypting a value. A hash of a phone
 number can be undone by hashing every possible phone number and comparing.
 Here there is nothing to compare against: the fake for `Maria Lopez` was

@@ -117,6 +117,7 @@ anything.
 | [Privacy guarantees](docs/privacy.md) | What is protected, what stays visible, known limits |
 | [Verification](docs/verification.md) | The checks that run and the fields of the report |
 | [File formats](docs/formats.md) | CSV, JSON, JSON Lines and Parquet specifics |
+| [Large files](docs/large-files.md) | Files of 50 GB and more: memory, time and disk use |
 | [Compressed, encrypted and archived files](docs/archives-and-encryption.md) | `.gz`, `.gpg`, `.zip`, `.tar` and directories; naming passphrases and keys |
 | [Python API](docs/python-api.md) | Using `lookalike` from code |
 

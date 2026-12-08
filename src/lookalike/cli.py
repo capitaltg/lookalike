@@ -52,7 +52,8 @@ def _common(p: argparse.ArgumentParser) -> None:
                    help="inside an archive or directory, leave files matching this glob out (repeatable)")
     p.add_argument("--max-size", type=int, metavar="MIB",
                    help="how much, in MiB, a file plus everything it expands to when decompressed and unpacked may take "
-                   f"(default {DEFAULT_MAX_BYTES >> 20})")
+                   f"(default: {DEFAULT_MAX_BYTES >> 20} for files that are loaded into memory, no limit for CSV and "
+                   "JSON Lines files, which are read as a stream)")
     p.add_argument("--config", metavar="FILE",
                    help=f"config file holding profiles (default: ${config.ENV_VAR}, ./{config.LOCAL_NAME}, "
                    "then ~/.config/lookalike/config.toml)")
@@ -176,6 +177,7 @@ def _access(a: argparse.Namespace) -> Access:
         copy=s.get("copy", []),
         skip=s.get("skip", []),
         max_bytes=size << 20 if size else DEFAULT_MAX_BYTES,
+        max_stream_bytes=size << 20 if size else None,
     )
 
 
@@ -227,8 +229,8 @@ def _summary(report: dict) -> str:
         rows = [["column", "type", "action", "cells", "distinct in", "distinct out", "check"]]
         for path, c in rep["columns"].items():
             rows.append([
-                path, c["type"], c["action"], str(c["cells"]),
-                str(c["distinct_in"]), str(c["distinct_out"]), "ok" if c["passed"] else "FAIL",
+                path, c["type"], c["action"], str(c.get("cells", "?")),
+                str(c.get("distinct_in", "?")), str(c.get("distinct_out", "?")), "ok" if c["passed"] else "FAIL",
             ])  # fmt: skip
         out += ([f"== {name} =="] if name else []) + [_table(rows), ""]
         if files is not None:  # a single file's own warnings and issues are the report's, printed below
@@ -255,7 +257,7 @@ def cmd_inspect(a: argparse.Namespace) -> int:
             continue
         rows = [["column", "type", "format", "action", "non-null", "distinct"]]
         for p in plans.values():
-            rows.append([p.path, p.type, p.fmt or "", p.action, str(p.values), str(p.distinct)])
+            rows.append([p.path, p.type, p.fmt or "", p.action, str(p.values), ("" if p.exact else "~") + str(p.distinct)])
         print(_table(rows) + ("\n" if len(found) > 1 else ""))
     return 0
 

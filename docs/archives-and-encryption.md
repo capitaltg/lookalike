@@ -43,8 +43,8 @@ directory becomes a directory (which must not exist yet).
 - **Only names and contents are carried over.** File times, owners,
   permissions and archive comments are not copied from the original, and
   empty directories inside an input directory are not recreated.
-- **All or nothing.** Every data file is verified in memory before anything
-  is written; the finished output is then read back from disk and must hold
+- **All or nothing.** Every data file is verified before the output gets
+  its name; the finished output is then read back from disk and must hold
   exactly what was verified. If one member fails, or anything goes wrong, no
   output is left behind.
 
@@ -228,17 +228,21 @@ lookalike anonymize export.zip.gpg safe.zip --profile vault
 
 ## Limits
 
-- Everything is held in memory. A file, plus everything it expands to when
-  decrypted, decompressed and unpacked (all layers and members added up), may
-  take at most 1 GiB by default; change that with `--max-size MIB`. The cap
-  also stops a small archive that expands enormously. In a directory, each
-  file has its own allowance. One input file may hold at most 100,000 archive
-  members, nested archives included.
+- Archives are held in memory, and so are JSON and Parquet files. Such a
+  file, plus everything it expands to when decrypted, decompressed and
+  unpacked (all layers and members added up), may take at most 1 GiB by
+  default; change that with `--max-size MIB`. The cap also stops a small
+  archive that expands enormously. In a directory, each file has its own
+  allowance. One input file may hold at most 100,000 archive members, nested
+  archives included.
+- CSV, TSV and JSON Lines files that are not inside an archive are read as a
+  stream, through their compression and encryption, and have no size limit
+  unless you give `--max-size`. See [Large files](large-files.md).
 - An archive member whose name points outside the archive (`../x`, `/x`)
   stops the run.
 - **File and member names are not anonymized.** `john_smith_2024.csv` keeps
   its name. Rename such files before sharing.
-- Decrypted originals are only ever held in memory. Data, keys and
+- Decrypted originals are never written to disk. Data, keys and
   passphrases reach `gpg` through a pipe, never as files or command-line
   arguments.
 - Not supported: `.zst`, `.7z` and `.rar`, zip's own password protection,

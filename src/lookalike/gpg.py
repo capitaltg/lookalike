@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import functools
 import os
+import queue
 import re
 import shutil
 import subprocess
@@ -224,8 +225,8 @@ class Gpg:
 
     # -- running gpg ------------------------------------------------------
 
-    def _run(self, args: list[str], home: Path | None, stdin: bytes = b"", limit: int | None = None) -> _Result:
-        """Run gpg, feed it ``stdin`` and collect its standard output, up to ``limit`` bytes."""
+    def _start(self, args: list[str], home: Path | None) -> tuple[subprocess.Popen, Path]:
+        """Start gpg with all three of its streams on pipes; returns it and the file its status goes to."""
         if home not in self._agents:
             self._agents.add(home)
             launch_agent(self.exe, home)
@@ -234,13 +235,30 @@ class Gpg:
         if home is not None:
             cmd += ["--homedir", path_for(self.exe, home)]
         env = {**os.environ, "LC_ALL": "C"}
-        out, err = bytearray(), bytearray()
-        flags = {"unfed": False, "too_big": False}
         try:
             pipe = subprocess.PIPE
-            p = subprocess.Popen(cmd + args, stdin=pipe, stdout=pipe, stderr=pipe, env=env)
+            return subprocess.Popen(cmd + args, stdin=pipe, stdout=pipe, stderr=pipe, env=env), status
         except OSError as e:
             raise GpgError(f"cannot run {self.exe}: {e}") from None
+
+    @staticmethod
+    def _words(status: Path, finished: bool = True) -> list[list[str]]:
+        """The status lines gpg wrote, as lists of words; the file is removed."""
+        try:
+            lines = status.read_text("utf-8", "replace").splitlines() if finished else []
+        except OSError:
+            lines = []
+        try:
+            status.unlink()
+        except OSError:
+            pass
+        return [w for ln in lines if ln.startswith("[GNUPG:] ") and (w := ln.split()[1:])]
+
+    def _run(self, args: list[str], home: Path | None, stdin: bytes = b"", limit: int | None = None) -> _Result:
+        """Run gpg, feed it ``stdin`` and collect its standard output, up to ``limit`` bytes."""
+        p, status = self._start(args, home)
+        out, err = bytearray(), bytearray()
+        flags = {"unfed": False, "too_big": False}
 
         def feed() -> None:
             try:
@@ -291,15 +309,7 @@ class Gpg:
                         f.close()
                     except OSError:
                         pass
-            try:
-                lines = status.read_text("utf-8", "replace").splitlines() if finished else []
-            except OSError:
-                lines = []
-            try:
-                status.unlink()
-            except OSError:
-                pass
-        words = [w for ln in lines if ln.startswith("[GNUPG:] ") and (w := ln.split()[1:])]
+            words = self._words(status, finished)
         fed = len(started) == 3 and not flags["unfed"] and not started[0].is_alive()
         return _Result(p.returncode, bytes(out), words, bytes(err).decode("utf-8", "replace"), flags["too_big"], fed)
 
@@ -357,12 +367,13 @@ class Gpg:
         return self._run([*extra, "--skip-verify", "--output", "-", "--decrypt"], home, first + data, limit)
 
     @staticmethod
-    def _opened(r: _Result) -> bool:
-        """Decrypted and integrity-checked, with all of the input read and all of the output received."""
+    def _opened(r: _Result, size: int | None = None) -> bool:
+        """Decrypted and integrity-checked, with all of the input read and all of the output
+        (``size`` bytes, when it was not collected in ``r.out``) received."""
         if not (r.fed and not r.too_big and r.has("DECRYPTION_OKAY") and r.has("GOODMDC")) or r.has("DECRYPTION_FAILED"):
             return False
         sizes = [int(s[1]) for s in r.status if s[0] == "PLAINTEXT_LENGTH" and len(s) > 1 and s[1].isdigit()]
-        if sizes and sum(sizes) != len(r.out):
+        if sizes and sum(sizes) != (len(r.out) if size is None else size):
             return False
         if r.rc == 0:
             return True
@@ -372,6 +383,49 @@ class Gpg:
         hidden = any(s[0] == "ENC_TO" and len(s) > 1 and not s[1].strip("0") for s in r.status)
         return hidden and all(where == "gpg-exit" for where, _ in r.codes())
 
+    @staticmethod
+    def _who(r: _Result) -> tuple[set[str], bool]:
+        """(names of the keys an opened message was encrypted to, whether a recipient stays hidden)."""
+        visible: set[str] = set()
+        used: set[str] = set()  # every name of the key that opened it, its primary key included
+        opener: set[str] = set()  # the (sub)key itself
+        hidden = 0
+        for s in r.status:
+            if s[0] == "ENC_TO" and len(s) > 1:
+                if s[1].strip("0"):
+                    visible.add(s[1].upper())
+                else:
+                    hidden += 1
+            elif s[0] == "DECRYPTION_KEY" and len(s) > 1:
+                opener |= key_ids(s[1])
+                for fpr in s[1:3]:
+                    used |= key_ids(fpr)
+        # One hidden recipient is accounted for if the key that opened the message is not a visible one.
+        known_hidden = 1 if opener and not (opener & visible) else 0
+        return visible | used, hidden > known_hidden
+
+    @staticmethod
+    def _why(r: _Result, passphrase: bytes | None) -> str:
+        """Why a message could not be decrypted, from gpg's status codes."""
+        codes = {code for _, code in r.codes()}
+        asked = r.has("NEED_PASSPHRASE_SYM") or r.has("NEED_PASSPHRASE")
+        if passphrase is None and (asked or codes & {11, 85, 99}):  # bad passphrase, no pinentry, cancelled
+            return f"a passphrase is needed; name it with --passphrase ({r.said()})"
+        if 11 in codes or r.has("BAD_PASSPHRASE") or "Bad passphrase" in r.err:
+            return "wrong passphrase"
+        if 17 in codes or "No secret key" in r.err:
+            ids = ", ".join(s[1] for s in r.status if s[0] == "NO_SECKEY" and len(s) > 1)
+            return f"it is encrypted to a key that is not available (key ID {ids}); name the private key with --key"
+        if r.has("NO_SECKEY"):  # the key is there but could not be unlocked
+            return f"the private key needs its passphrase; name it with --passphrase ({r.said()})"
+        if r.has("DECRYPTION_FAILED") and passphrase is not None:
+            return f"wrong passphrase or damaged file ({r.said()})"
+        if not r.has("BEGIN_DECRYPTION"):
+            return "it is not an encrypted OpenPGP message"
+        if r.has("DECRYPTION_OKAY") and not r.has("GOODMDC"):
+            return "it is encrypted without integrity protection, which is not accepted"
+        return r.said()
+
     def decrypt(
         self, data: bytes, passphrase: bytes | None, home: Path | None, limit: int | None, name: str
     ) -> Decrypted:
@@ -379,43 +433,8 @@ class Gpg:
         if r.too_big:
             raise GpgError(f"{name}: decrypts to more than the size limit allows; raise --max-size if that is expected")
         if self._opened(r):
-            visible: set[str] = set()
-            used: set[str] = set()  # every name of the key that opened it, its primary key included
-            opener: set[str] = set()  # the (sub)key itself
-            hidden = 0
-            for s in r.status:
-                if s[0] == "ENC_TO" and len(s) > 1:
-                    if s[1].strip("0"):
-                        visible.add(s[1].upper())
-                    else:
-                        hidden += 1
-                elif s[0] == "DECRYPTION_KEY" and len(s) > 1:
-                    opener |= key_ids(s[1])
-                    for fpr in s[1:3]:
-                        used |= key_ids(fpr)
-            # One hidden recipient is accounted for if the key that opened the message is not a visible one.
-            known_hidden = 1 if opener and not (opener & visible) else 0
-            return Decrypted(r.out, visible | used, hidden > known_hidden)
-        codes = {code for _, code in r.codes()}
-        asked = r.has("NEED_PASSPHRASE_SYM") or r.has("NEED_PASSPHRASE")
-        if passphrase is None and (asked or codes & {11, 85, 99}):  # bad passphrase, no pinentry, cancelled
-            why = f"a passphrase is needed; name it with --passphrase ({r.said()})"
-        elif 11 in codes or r.has("BAD_PASSPHRASE") or "Bad passphrase" in r.err:
-            why = "wrong passphrase"
-        elif 17 in codes or "No secret key" in r.err:
-            ids = ", ".join(s[1] for s in r.status if s[0] == "NO_SECKEY" and len(s) > 1)
-            why = f"it is encrypted to a key that is not available (key ID {ids}); name the private key with --key"
-        elif r.has("NO_SECKEY"):  # the key is there but could not be unlocked
-            why = f"the private key needs its passphrase; name it with --passphrase ({r.said()})"
-        elif r.has("DECRYPTION_FAILED") and passphrase is not None:
-            why = f"wrong passphrase or damaged file ({r.said()})"
-        elif not r.has("BEGIN_DECRYPTION"):
-            why = "it is not an encrypted OpenPGP message"
-        elif r.has("DECRYPTION_OKAY") and not r.has("GOODMDC"):
-            why = "it is encrypted without integrity protection, which is not accepted"
-        else:
-            why = r.said()
-        raise GpgError(f"{name}: cannot decrypt: {why}")
+            return Decrypted(r.out, *self._who(r))
+        raise GpgError(f"{name}: cannot decrypt: {self._why(r, passphrase)}")
 
     def opens(self, data: bytes, passphrase: bytes, home: Path, limit: int | None) -> bool:
         """Whether ``passphrase`` alone decrypts the message."""
@@ -442,3 +461,274 @@ class Gpg:
         if r.rc != 0 or not r.fed or not r.out:
             raise GpgError(f"gpg could not encrypt the output: {r.said()}")
         return r.out
+
+    # -- messages of any size, a piece at a time ----------------------------
+
+    def decrypt_stream(self, src, passphrase: bytes | None, home: Path | None, name: str) -> "Decrypting":
+        """The plaintext of the message read from ``src``, as a stream (see ``Decrypting``)."""
+        return Decrypting(self, src, passphrase, home, name)
+
+    def opens_stream(self, src, passphrase: bytes, home: Path) -> bool:
+        """Whether ``passphrase`` alone decrypts the message read from ``src``."""
+        with Decrypting(self, src, passphrase, home, "input") as d:
+            try:
+                while d.read(CHUNK):
+                    pass
+            except GpgError:
+                pass
+            r = d.result
+        return r is not None and r.has("DECRYPTION_OKAY") and not r.has("DECRYPTION_FAILED")  # lenient, as ``opens``
+
+    def encrypt_stream(
+        self,
+        write,
+        home: Path,
+        *,
+        passphrase: bytes | None = None,
+        recipients: list[str] | None = None,
+        armor: bool = False,
+    ) -> "Encrypting":
+        """Something to ``write`` plaintext to; the encrypted message is handed to ``write`` as gpg produces it."""
+        args = ["--armor"] if armor else []
+        if recipients:
+            for fpr in recipients:
+                args += ["--recipient", fpr]
+            return Encrypting(self, [*args, "--trust-model", "always", "--output", "-", "--encrypt"], home, b"", write)
+        extra, first = self._pass(passphrase)
+        args = [*args, *extra, "--cipher-algo", "AES256", "--output", "-", "--symmetric"]
+        return Encrypting(self, args, home, first, write)
+
+
+class _Piped:
+    """A running gpg whose error text is drained (and mostly dropped) by a thread."""
+
+    def __init__(self, gpg: Gpg, args: list[str], home: Path | None):
+        self._p, self._status = gpg._start(args, home)
+        self._err = bytearray()
+        self._threads: list[threading.Thread] = []
+        self._over = False
+        self.result: _Result | None = None
+        self._spawn(self._drain)
+
+    def _spawn(self, work) -> None:
+        t = threading.Thread(target=work, daemon=True)
+        t.start()
+        self._threads.append(t)
+
+    def _drain(self) -> None:  # kept in memory, and only the first part
+        try:
+            while chunk := self._p.stderr.read1(CHUNK):
+                if len(self._err) < ERR_KEEP:
+                    self._err.extend(chunk[: ERR_KEEP - len(self._err)])
+        except (OSError, ValueError):
+            pass
+
+    def _end(self, fed: bool, kill: bool = False) -> _Result:
+        """Wait for gpg (or stop it) and gather what it said. Safe to call again."""
+        if self.result is not None:
+            return self.result
+        self._over = True
+        if kill:
+            self._p.kill()
+        self._p.wait()
+        # Everything gpg wrote is read within moments of its exit. A pipe that stays open longer is
+        # being held by a helper gpg started; its reader is left behind rather than waited for.
+        for t in self._threads:
+            t.join(GRACE)
+        if not any(t.is_alive() for t in self._threads):
+            for f in (self._p.stdin, self._p.stdout, self._p.stderr):
+                try:
+                    f.close()
+                except (OSError, ValueError):
+                    pass
+        words = Gpg._words(self._status, not kill)
+        err = bytes(self._err).decode("utf-8", "replace")
+        self.result = _Result(self._p.returncode, b"", words, err, False, fed and not kill)
+        return self.result
+
+
+class Decrypting(_Piped):
+    """The plaintext of an encrypted message, read as gpg produces it.
+
+    Nothing read can be relied on until the read that returns nothing: that is
+    where gpg's verdict on the whole message arrives, and a message that did
+    not decrypt and pass its integrity check raises ``GpgError`` there. After
+    it, ``keys`` and ``hidden`` say whom the message was encrypted to.
+    """
+
+    def __init__(self, gpg: Gpg, src, passphrase: bytes | None, home: Path | None, name: str):
+        extra, first = gpg._pass(passphrase, home)
+        super().__init__(gpg, [*extra, "--skip-verify", "--output", "-", "--decrypt"], home)
+        self._src, self._first, self._passphrase, self._name = src, first, passphrase, name
+        self._unfed = False
+        self._src_error: BaseException | None = None
+        self._q: queue.Queue = queue.Queue(maxsize=8)
+        self._exited_at: float | None = None
+        self._failure: BaseException | None = None
+        self._cut = False  # gpg's output stopped coming without having ended
+        self._left = memoryview(b"")
+        self.count = 0
+        self.keys: set[str] = set()
+        self.hidden = False
+        self._spawn(self._feed)
+        self._spawn(self._collect)
+
+    def _feed(self) -> None:
+        stdin = self._p.stdin
+        try:
+            stdin.write(self._first)
+            while not self._over:
+                try:
+                    chunk = self._src.read(CHUNK)
+                except BaseException as e:  # what is being decrypted could not be read: that is the error to report
+                    self._src_error = e
+                    break
+                if not chunk:
+                    break
+                stdin.write(chunk)
+        except (OSError, ValueError):  # gpg stopped reading before the end
+            self._unfed = True
+        finally:
+            try:
+                stdin.close()
+            except (OSError, ValueError):
+                self._unfed = True
+
+    def _collect(self) -> None:
+        try:
+            while chunk := self._p.stdout.read1(CHUNK):
+                while not self._over:
+                    try:
+                        self._q.put(chunk, timeout=0.5)
+                        break
+                    except queue.Full:
+                        continue
+        except (OSError, ValueError):
+            if not self._over:  # (once it is over the pipe is closed under this thread: that is no news)
+                self._cut = True
+                self._p.kill()  # nothing takes its output any more: it must not be left waiting to write it
+        while not self._over:
+            try:
+                self._q.put(None, timeout=0.5)
+                break
+            except queue.Full:
+                continue
+
+    def read(self, n: int = -1) -> bytes:
+        """The next piece of plaintext (of whatever size gpg produced), or nothing at the verified end."""
+        if self._failure is not None:
+            raise self._failure
+        if self._left:
+            out = self._left[:n] if n >= 0 else self._left
+            self._left = self._left[len(out) :]
+            return bytes(out)
+        if self._over:
+            return b""
+        while True:
+            try:
+                chunk = self._q.get(timeout=0.5)
+            except queue.Empty:
+                # gpg has exited and its output has not ended: a helper it started holds the pipe
+                if self._p.poll() is not None:
+                    self._exited_at = self._exited_at or time.monotonic()
+                    if time.monotonic() - self._exited_at > GRACE:
+                        chunk = None
+                    else:
+                        continue
+                else:
+                    continue
+            if chunk is None:
+                try:
+                    self._finish()
+                except BaseException as e:
+                    self._failure = e  # and every later read says so again: this is never a clean end
+                    raise
+                return b""
+            self.count += len(chunk)
+            if 0 <= n < len(chunk):
+                self._left = memoryview(chunk)[n:]
+                chunk = chunk[:n]
+            return chunk
+
+    def _finish(self) -> None:
+        r = self._end(not self._unfed)
+        if self._src_error is not None:
+            raise self._src_error
+        if not Gpg._opened(r, self.count):
+            raise GpgError(f"{self._name}: cannot decrypt: {Gpg._why(r, self._passphrase)}")
+        if self._cut:
+            raise GpgError(f"{self._name}: cannot decrypt: what gpg produced could not be read to its end")
+        self.keys, self.hidden = Gpg._who(r)
+
+    def close(self) -> None:
+        if self.result is None:
+            self._end(False, kill=True)
+
+    def __enter__(self) -> "Decrypting":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
+
+
+class Encrypting(_Piped):
+    """Takes plaintext with ``write``; passes the encrypted message on, as gpg produces it, to the
+    ``write`` it was given (called from another thread). ``close`` raises unless all of it went through."""
+
+    def __init__(self, gpg: Gpg, args: list[str], home: Path, first: bytes, write):
+        super().__init__(gpg, args, home)
+        self._write = write
+        self._down_error: BaseException | None = None
+        self._unfed = False
+        self.count = 0
+        self._spawn(self._pump)
+        self._put(first)
+
+    def _pump(self) -> None:
+        while True:
+            try:
+                chunk = self._p.stdout.read1(CHUNK)
+            except (OSError, ValueError) as e:  # the pipe was closed (gpg was stopped), or cannot be read
+                if not self._over:
+                    self._down_error = GpgError(f"gpg could not encrypt the output: its output could not be read ({type(e).__name__})")
+                    self._p.kill()
+                return
+            if not chunk:
+                return
+            self.count += len(chunk)
+            try:
+                self._write(chunk)
+            except BaseException as e:  # where the output goes failed (a full disk)
+                # Stop gpg: with nothing taking its output it would stop taking input, and whoever
+                # is writing that would wait for ever.
+                self._down_error = e
+                self._p.kill()
+                return
+
+    def _put(self, data: bytes) -> None:
+        try:
+            self._p.stdin.write(data)
+        except (OSError, ValueError):
+            self._unfed = True
+
+    def write(self, data: bytes) -> None:
+        if self._unfed or self._down_error is not None:
+            self.close()
+        self._put(data)
+
+    def close(self) -> None:
+        if self.result is not None:
+            return
+        try:
+            self._p.stdin.close()
+        except (OSError, ValueError):
+            self._unfed = True
+        r = self._end(not self._unfed)
+        if self._down_error is not None:
+            raise self._down_error
+        if r.rc != 0 or not r.fed or not self.count:
+            raise GpgError(f"gpg could not encrypt the output: {r.said()}")
+
+    def abort(self) -> None:
+        if self.result is None:
+            self._end(False, kill=True)
