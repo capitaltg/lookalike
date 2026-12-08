@@ -7,15 +7,15 @@ stored anywhere.
 
 ## Cut a release
 
-1. Set the new version in `pyproject.toml` (`version = "0.2.0"`), run
+1. Set the new version in `pyproject.toml` (`version = "0.3.0"`), run
    `uv lock`, and merge that to `main`.
 2. Tag that commit on `main` and push the tag. The tag must be `v` plus the
    version:
 
    ```
    git checkout main && git pull
-   git tag v0.2.0
-   git push origin v0.2.0
+   git tag v0.3.0
+   git push origin v0.3.0
    ```
 
 3. Watch the `release` workflow under the repository's *Actions* tab. When it
