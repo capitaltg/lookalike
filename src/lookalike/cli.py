@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import stat
 import sys
 from dataclasses import asdict
@@ -124,6 +125,10 @@ def _cli_settings(a: argparse.Namespace) -> dict:
     return s
 
 
+def _is_command(ref: str | None) -> bool:
+    return ref is not None and ref.startswith("cmd:")
+
+
 def _resolve(a: argparse.Namespace) -> dict:
     """Profile settings with the command line on top.
 
@@ -135,7 +140,8 @@ def _resolve(a: argparse.Namespace) -> dict:
     cli = _cli_settings(a)
     if not a.profile:
         return cli
-    s = dict(config.load_profile(a.profile, a.config))
+    path, profile = config.load_profile(a.profile, a.config)
+    s = dict(profile)
     if "no_null_tokens" in cli or "null_values" in cli:
         s.pop("no_null_tokens", None)
         s.pop("null_values", None)
@@ -148,6 +154,15 @@ def _resolve(a: argparse.Namespace) -> dict:
             s[k] = {**v, **{c: t for c, t in s.get(k, {}).items() if c not in v}}
         else:
             s[k] = v
+    if config.unnamed(path, a.config):
+        # Only what this command would fetch: not a reference replaced on the command line,
+        # nor one that does not apply to it (the output key, in inspect).
+        for k in SECRETS:
+            if hasattr(a, k) and k not in cli and _is_command(s.get(k)):
+                raise ValueError(
+                    f"profile [{a.profile}]: {k} runs a command, and {config.LOCAL_NAME} was found in the current "
+                    f"directory, not named by you. If you trust that file, add --config {config.LOCAL_NAME}"
+                )
     if s.get("format") is not None and s["format"] not in FORMATS:
         raise ValueError(f"profile [{a.profile}]: format must be one of {', '.join(FORMATS)}")
     return s
@@ -311,7 +326,11 @@ def cmd_profile_save(a: argparse.Namespace) -> int:
     make_plans([], Options(types=prof.get("types", {})))  # reject unknown types and unusable patterns now
     path = config.save_profile(a.name, prof, a.config)
     print(f"saved profile [{a.name}] to {path}", file=sys.stderr)
-    print(f"use it with: lookalike anonymize INPUT OUTPUT --profile {a.name}", file=sys.stderr)
+    hint = f"use it with: lookalike anonymize INPUT OUTPUT --profile {a.name}"
+    # A file named now has to be named then, and so has one that must be trusted to run a command.
+    if a.config or (config.unnamed(path) and any(_is_command(prof.get(k)) for k in SECRETS)):
+        hint += f" --config {shlex.quote(str(path))}"
+    print(hint, file=sys.stderr)
     return 0
 
 

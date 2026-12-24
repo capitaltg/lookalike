@@ -61,6 +61,9 @@ pip install "lookalike[parquet]"
   are replaced by values of the same kind.
 - Top-level integer columns stay inside what their type can hold (`int8`
   stays within -128 to 127).
+- Brotli-compressed files need pyarrow 26.0.1 or newer, and so Python 3.11 or
+  newer. Older versions have a Brotli decoder that a crafted file can use to
+  run code (CVE-2026-111497), so with them `lookalike` refuses such a file.
 - These cases stop with an error instead of writing output:
   - `--drop` on a field nested inside a struct (drop the whole column
     instead);

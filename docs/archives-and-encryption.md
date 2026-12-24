@@ -90,7 +90,9 @@ pass `--skip '._*'`.
 
 `lookalike` runs the `gpg` program (GnuPG 2.2 or newer) to decrypt. On
 Windows it comes with Git Bash and with Gpg4win; on macOS, `brew install
-gnupg`.
+gnupg`. On Windows, `gpg`, `aws`, `conjur` and the programs of `cmd:` are looked
+for in the folders your `PATH` names in full, and not in the current directory:
+a program that came with the data is not run.
 
 A passphrase or key is never typed on the command line, where it would end up
 in your shell history and in the process list. You name **where it is** and
@@ -100,7 +102,7 @@ in your shell history and in the process list. You name **where it is** and
 |---|---|
 | `env:VAR` | the value of environment variable `VAR` |
 | `file:PATH` | the contents of a file |
-| `cmd:COMMAND` | what a command prints, e.g. `cmd:pass show team/gpg`. Run directly, not through a shell; quote arguments the way a POSIX shell does, on Windows too (`cmd:'C:\tools\getpw.exe' --name "team gpg"`). |
+| `cmd:COMMAND` | what a command prints, e.g. `cmd:pass show team/gpg`. Run directly, not through a shell; quote arguments the way a POSIX shell does, on Windows too (`cmd:'C:\tools\getpw.exe' --name "team gpg"`). (Windows itself runs a `.cmd` or `.bat` file through its command interpreter.) Not accepted from a `lookalike.toml` that was only [found in the current directory](cli.md#profiles). |
 | `aws-sm:NAME` | an AWS Secrets Manager secret. `aws-sm:NAME#field` picks one key of a JSON secret. `NAME` may be an ARN. |
 | `conjur:ID` | a CyberArk Conjur variable |
 

@@ -22,13 +22,14 @@ import json
 import os
 import re
 import shlex
-import shutil
 import ssl
 import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+
+from . import programs
 
 SCHEMES = ("env", "file", "cmd", "aws-sm", "conjur")
 TIMEOUT = 60
@@ -111,7 +112,13 @@ def _file(path: str, option: str) -> bytes:
         raise SecretError(f"{option}: cannot read {path}: {e.strerror or e}") from None
 
 
-def _run(args: list[str], option: str, what: str, quote_stderr: bool = True) -> bytes:
+def _run(args: list[str], option: str, what: str, known_cli: bool = True) -> bytes:
+    """What a program prints. ``known_cli``: aws or conjur, given a name; not a command of the user's own."""
+    if known_cli and programs.WINDOWS and args[0].lower().endswith((".bat", ".cmd")):
+        # Windows runs these through its command interpreter, which would act on such characters
+        # in a name (aws.cmd is how the AWS CLI comes when it is installed with pip).
+        if any(c in a for a in args[1:] for c in '"%&|<>^!\r\n'):
+            raise SecretError(f"{option}: {what} is a batch file here, and the name has characters it cannot be given")
     try:
         r = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT)
     except FileNotFoundError:
@@ -123,7 +130,7 @@ def _run(args: list[str], option: str, what: str, quote_stderr: bool = True) -> 
     if r.returncode != 0:
         # A known CLI explains itself on stderr (expired sign-in, access denied). What an arbitrary
         # command prints there is not repeated: it could be the secret.
-        said = r.stderr.decode("utf-8", "replace").strip()[-500:] if quote_stderr else ""
+        said = r.stderr.decode("utf-8", "replace").strip()[-500:] if known_cli else ""
         raise SecretError(f"{option}: {what} failed with exit status {r.returncode}" + (f": {said}" if said else ""))
     return r.stdout
 
@@ -135,7 +142,13 @@ def _cmd(command: str, option: str) -> bytes:
         raise SecretError(f"{option}: cmd: unbalanced quotes in the command") from None
     if not args:
         raise SecretError(f"{option}: cmd: needs a command")
-    return _run(args, option, f"the command {args[0]!r}", quote_stderr=False)
+    what = f"the command {args[0]!r}"
+    if programs.WINDOWS and not os.path.dirname(args[0]):  # Windows would try the current directory first
+        found = programs.which(args[0])
+        if found is None:
+            raise SecretError(f"{option}: {what}: command not found: {args[0]}")
+        args[0] = found
+    return _run(args, option, what, known_cli=False)
 
 
 def _aws(rest: str, option: str) -> bytes:
@@ -155,7 +168,7 @@ def _aws(rest: str, option: str) -> bytes:
         except Exception as e:  # botocore raises many types; none of them carries the secret
             raise SecretError(f"{option}: AWS Secrets Manager: {e}") from None
         text, blob = got.get("SecretString"), got.get("SecretBinary")
-    elif cli := shutil.which("aws"):
+    elif cli := programs.which("aws"):
         args = [cli, "secretsmanager", "get-secret-value", "--secret-id", name, "--output", "json"]
         out = _run(args + (["--region", region] if region else []), option, "the AWS CLI")
         try:
@@ -235,7 +248,7 @@ def _conjur(ident: str, option: str) -> bytes:
             f"{base}/secrets/{q(account, safe='')}/variable/{q(ident, safe='')}",
             option, headers={"Authorization": f'Token token="{token.decode("ascii")}"'},
         )  # fmt: skip
-    if cli := shutil.which("conjur"):
+    if cli := programs.which("conjur"):
         out = _run([cli, "variable", "get", "-i", ident], option, "the Conjur CLI")
         # the CLI prints the value and a line ending
         return out[:-2] if out.endswith(b"\r\n") else out[:-1] if out.endswith(b"\n") else out

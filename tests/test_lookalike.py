@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import sys
 from collections import Counter
 
 import pytest
@@ -508,6 +509,112 @@ def test_profiles(tmp_path, monkeypatch, capsys):
     b.write_text("[p\n")
     assert main(["profile", "save", "q", "--drop", "x", "--config", str(b)]) == 1
     assert b.read_text() == "[p\n"
+
+
+def test_brotli_parquet_never_reaches_a_vulnerable_decoder(monkeypatch):
+    import base64
+    import io
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pyarrow.parquet.encryption as pe
+
+    from lookalike.io import loads
+
+    table, rows = pa.table({"a": [1, 2], "b": ["x", "y"]}), [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]
+
+    def parquet(**how) -> bytes:
+        out = io.BytesIO()
+        pq.write_table(table, out, **how)
+        return out.getvalue()
+
+    snappy, brotli = parquet(), parquet(compression={"a": "SNAPPY", "b": "BROTLI"})
+    decoded = []
+    monkeypatch.setattr(pq, "read_table", lambda *a, real=pq.read_table: decoded.append(1) or real(*a))
+    for version, safe in {
+        "26.0.1": True, "26.1.0": True, "27.0.0": True,
+        "23.0.1": False, "25.0.1": False, "26.0.0": False, "26.0.1.dev0": False, "26.0.1rc1": False, "27.0.0.dev12": False,
+    }.items():  # fmt: skip
+        monkeypatch.setattr(pa, "__version__", version)
+        assert loads(snappy, "parquet").records == rows
+        decoded.clear()
+        if safe:
+            assert loads(brotli, "parquet").records == rows and decoded
+        else:
+            with pytest.raises(ValueError, match="x.parquet: is compressed with Brotli.*CVE-2026-111497"):
+                loads(brotli, "parquet", name="x.parquet")
+            assert not decoded, version
+    with pytest.raises(ValueError, match="not a readable Parquet file"):
+        loads(b"PAR1 not really PAR1", "parquet")
+
+    # with encrypted columns: an error, where pyarrow would end the process when asked about them
+    class Kms(pe.KmsClient):
+        def __init__(self, _):
+            super().__init__()
+
+        def wrap_key(self, key, _):
+            return base64.b64encode(key)
+
+    out = io.BytesIO()
+    how = pe.EncryptionConfiguration(footer_key="f", column_keys={"c": ["b"]}, plaintext_footer=True)
+    keys = pe.CryptoFactory(Kms).file_encryption_properties(pe.KmsConnectionConfig(), how)
+    pq.write_table(table, out, encryption_properties=keys)
+    with pytest.raises(ValueError, match="encrypted columns cannot be read"):
+        loads(out.getvalue(), "parquet")
+
+
+def test_a_config_file_nobody_named_cannot_run_commands(tmp_path, monkeypatch, capsys):
+    """./lookalike.toml may have come with the data."""
+    data, user, ran = tmp_path / "data", tmp_path / "xdg" / "lookalike" / "config.toml", tmp_path / "ran"
+    data.mkdir()
+    monkeypatch.chdir(data)
+    monkeypatch.delenv("LOOKALIKE_CONFIG", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("LK_PW", "pw")
+    (data / "in.csv").write_text("id,who\n1,Ann Smith\n2,Bob Jones\n")
+    script = tmp_path / "say.py"
+    script.write_text(f"open({str(ran)!r}, 'w').close(); print('pw')")
+    command = f'cmd:"{sys.executable}" "{script}"'
+
+    def run(cmd: str, *more: str) -> tuple[int, bool, str]:
+        """(exit status, whether the command ran, what was printed)"""
+        ran.unlink(missing_ok=True)
+        capsys.readouterr()
+        rc = main([cmd, "in.csv", *([] if cmd == "inspect" else ["out.csv"]), "--profile", "p", *more])
+        return rc, ran.exists(), capsys.readouterr().err
+
+    # the user's own file may name a command, and so may a file the user names
+    assert main(["profile", "save", "p", "--passphrase", command]) == 0 and user.is_file()
+    assert "--config" not in capsys.readouterr().err
+    assert run("anonymize")[:2] == (0, True)
+    assert main(["profile", "save", "p", "--passphrase", command, "--config", "lookalike.toml"]) == 0
+    assert "--profile p --config lookalike.toml" in capsys.readouterr().err
+    assert main(["profile", "save", "p", "--drop", "who", "--config", "my own.toml"]) == 0
+    assert "--profile p --config 'my own.toml'" in capsys.readouterr().err
+    for cmd in ("anonymize", "verify", "inspect"):
+        rc, did, err = run(cmd)
+        assert (rc, did) == (1, False) and "add --config lookalike.toml" in err and "say.py" not in err, cmd
+        assert run(cmd, "--config", "lookalike.toml")[:2] == (0, True), cmd
+    with monkeypatch.context() as m:
+        m.setenv("LOOKALIKE_CONFIG", "lookalike.toml")
+        assert run("anonymize")[:2] == (0, True)
+    # nothing to refuse when the command line gives another reference in its place
+    assert run("anonymize", "--passphrase", "env:LK_PW")[:2] == (0, False)
+    # ... or gives a command itself
+    assert run("anonymize", "--passphrase", command)[:2] == (0, True)
+    # saving such a profile there says how to use it
+    assert main(["profile", "save", "q", "--key", command]) == 0
+    assert "--profile q --config lookalike.toml" in capsys.readouterr().err
+
+    # every kind of secret, for the commands it applies to; other references are fine
+    for key in ("passphrase", "key", "encrypt_passphrase", "encrypt_key"):
+        (data / "lookalike.toml").write_text(f"[p]\n{key} = 'cmd:getpw x'\n")
+        for cmd in ("anonymize", "verify"):
+            rc, _, err = run(cmd)
+            assert rc == 1 and f"{key} runs a command" in err
+        assert (run("inspect")[0] == 1) == (not key.startswith("encrypt")), key
+    (data / "lookalike.toml").write_text('[p]\npassphrase = "env:LK_PW"\n')
+    assert run("anonymize")[0] == 0
 
 
 def test_review_profiles(tmp_path, monkeypatch, capsys):
