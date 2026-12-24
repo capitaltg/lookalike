@@ -17,6 +17,10 @@ original.
 Treat the output as de-identified working data, not as something fit for
 unrestricted public release.
 
+If you need a formal guarantee instead, and can do without exact patterns, use
+[`--guarantee-anonymity`](anonymity-guarantee.md). The rest of this page is
+about output made without it.
+
 ## Why the fakes cannot be reversed
 
 For each column, `lookalike` lists the distinct values and draws one random
@@ -90,6 +94,7 @@ Anyone holding the output can see:
 | Free-text notes | `--drop`; scrambled text has no use anyway |
 | Column names that give things away | Rename them in the output yourself; `lookalike` does not change headers or JSON keys |
 | Very rare values | Remove or group those rows before anonymizing |
+| Someone recognising a person by any of their values or patterns | [`--guarantee-anonymity`](anonymity-guarantee.md) puts a provable limit on it, at the price of exact patterns. Column names still come out as they are. |
 
 ## Known limits
 
@@ -110,5 +115,5 @@ Anyone holding the output can see:
   A name such as `john_smith.csv` is yours to change.
 - **`--copy`.** A copied file is put in the output without being opened. That
   is your decision and is listed as a warning.
-- **This is not k-anonymity or differential privacy.** If you need a formal
-  guarantee of that kind, this tool alone does not provide it.
+- **This is not k-anonymity or differential privacy.** For differentially
+  private output, use [`--guarantee-anonymity`](anonymity-guarantee.md).

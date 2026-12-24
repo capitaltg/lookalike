@@ -67,6 +67,10 @@ By default these strings count as blanks: `NULL`, `null`, `None`, `N/A`,
 | `--report FILE` | Save the verification results as JSON. Contains column names, your options and counts; no cell values. |
 | `--shuffle-rows` | Write the rows in random order. Use this when the original order itself gives something away (for example, sorted by surname). |
 | `--preserve-order` | Numeric and date columns keep their sort order: the smallest original becomes the smallest fake, and so on. Reveals rank; off by default. |
+| `--guarantee-anonymity` | Make the output up from noisy totals, so that it is provably anonymous (differentially private). Frequencies become approximate and relations between columns are lost. See [Guaranteed anonymity](anonymity-guarantee.md). |
+| `--person COLUMN` | With `--guarantee-anonymity`: the column that tells people apart, so that all records of a person are protected together. |
+| `--records-per-person N` | With `--person`: use at most this many records of each person. Default 10. |
+| `--epsilon E` | With `--guarantee-anonymity`: how strong the guarantee is; smaller is stronger and noisier. Default 1. |
 | `--locale LOCALE` | Language/region for fake names and addresses, e.g. `en_GB`, `de_DE`. Default `en_US`. |
 | `--seed N` | Produce the same output every run. For tests only; without it the operating system's secure random source is used. |
 | `--encrypt-passphrase REF` | Encrypt the output with this passphrase; the output name must end in `.gpg`. It must not be the input's passphrase. See [Encrypting the output](archives-and-encryption.md#encrypting-the-output). |
@@ -130,6 +134,10 @@ to change or remove one, edit the file.
 | `locale` | `--locale` | string |
 | `preserve_order` | `--preserve-order` | `true` or `false` |
 | `shuffle_rows` | `--shuffle-rows` | `true` or `false` |
+| `guarantee_anonymity` | `--guarantee-anonymity` | `true` or `false` |
+| `person` | `--person` | a column |
+| `records_per_person` | `--records-per-person` | whole number |
+| `epsilon` | `--epsilon` | number |
 | `copy` | `--copy` | list of patterns |
 | `skip` | `--skip` | list of patterns |
 | `passphrase`, `key` | `--passphrase`, `--key` | a reference such as `"env:GPG_PASS"`, never the secret |
@@ -165,11 +173,12 @@ profile:
 - `--keep`, `--drop`, `--copy`, `--skip` and `--type` are added to the profile's. If a `--type`
   on the command line and one in the profile cover the same column, the
   command line wins, even when the profile's uses a wildcard.
-- `--format`, `--delimiter`, `--locale`, `--passphrase`, `--key` and the
-  `--encrypt-...` options replace the profile's value.
+- `--format`, `--delimiter`, `--locale`, `--person`, `--records-per-person`,
+  `--epsilon`, `--passphrase`, `--key` and the `--encrypt-...` options replace the profile's value.
 - `--null-value` or `--no-null-tokens` replaces whatever the profile says
   about nulls.
-- A switch the profile turns on (`shuffle_rows`, `preserve_order`) cannot be
+- A switch the profile turns on (`shuffle_rows`, `preserve_order`,
+  `guarantee_anonymity`) cannot be
   turned off from the command line; edit the profile or leave `--profile` out.
 
 A profile with `shuffle_rows = true` makes `verify --profile` compare as
@@ -249,6 +258,12 @@ passphrase:
 ```
 lookalike anonymize export.zip.gpg safe.zip.gpg --copy README.txt \
     --passphrase env:GPG_PASS --encrypt-passphrase env:SHARE_PASS
+```
+
+Output that is provably anonymous, for sharing more widely:
+
+```
+lookalike anonymize orders.csv safe.csv --guarantee-anonymity --person customer_id
 ```
 
 Semicolon-separated file with a `.txt` extension:

@@ -68,6 +68,21 @@ rows = [
 fake_rows, plans, _ = anonymize(rows, Options())
 ```
 
+## Guaranteed anonymity
+
+`anonymize_path` takes `guarantee_anonymity` like any other option. For
+records in memory use `synthesize`, which returns made-up records and the
+report:
+
+```python
+from lookalike import Options, synthesize
+
+fake_rows, report = synthesize(rows, Options(guarantee_anonymity=True, person="customer_id"))
+```
+
+Records must be dictionaries; the columns of the result are in alphabetical
+order. See [Guaranteed anonymity](anonymity-guarantee.md) for what it promises.
+
 ## Reference
 
 ### `Options`
@@ -82,6 +97,10 @@ fake_rows, plans, _ = anonymize(rows, Options())
 | `preserve_order` | `False` | Keep sort order of numbers and dates |
 | `shuffle_rows` | `False` | Randomise row order |
 | `seed` | `None` | Fixed seed for reproducible output (tests only) |
+| `guarantee_anonymity` | `False` | Make the output up from noisy totals ([Guaranteed anonymity](anonymity-guarantee.md)) |
+| `epsilon` | `None` (1) | With it: the strength of the guarantee |
+| `person` | `None` | With it: the column that tells people apart |
+| `records_per_person` | `None` (10) | With `person`: how many records of each person are used |
 | `int_limits` | `{}` | `{column: (min, max)}` bounds for integer columns |
 
 Column names follow the same rules as on the command line; see
@@ -94,6 +113,7 @@ Column names follow the same rules as on the command line; see
 | `load(path, fmt=None, delimiter=None)` | A `Dataset` with `.fmt`, `.records` and `.meta` |
 | `make_plans(records, opts)` | `{column: ColumnPlan}`: the detected type and action per column, without changing anything |
 | `anonymize(records, opts)` | `(records, plans, order)`. `order` is `None` unless rows were shuffled; then output row `i` came from input row `order[i]` |
+| `synthesize(records, opts)` | `(records, report)`: made-up records with a guarantee of anonymity. Needs `guarantee_anonymity`; `anonymize` refuses it |
 | `verify(original, anonymized, plans, is_null, dropped, order=None, aligned=True)` | The report as a dict; see [Verification](verification.md) |
 | `save(dataset, records, path, dropped)` | Writes `records` in the format of `dataset` |
 

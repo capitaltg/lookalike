@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable, Iterator
 
-from . import pipeline, secretref, streams
+from . import guarantee, pipeline, secretref, streams
 from .core import Options, anonymize, make_plans, null_test, selector
 from .gpg import Gpg, GpgError, key_ids
 from .io import EXTENSIONS, FORMATS, STREAMED, Dataset, dumps, guess_format, loads
@@ -303,11 +303,12 @@ def read_archive(
     return out
 
 
-def write_archive(kind: str, members: list[Member]) -> bytes:
+def write_archive(kind: str, members: list[Member], now: float | None = None) -> bytes:
     """A new archive holding ``members``. Only names and contents are carried
-    over: times, owners, permissions and comments of the original are not."""
+    over: times, owners, permissions and comments of the original are not.
+    ``now`` is the time its members get."""
     buf = io.BytesIO()
-    now = time.time()
+    now = time.time() if now is None else now
     if kind == "zip":
         stamp = time.localtime(now)[:6]
         with zipfile.ZipFile(buf, "w") as zf:
@@ -1149,6 +1150,8 @@ class _Run:
         self.issues: list[str] = []
         self.shuffled = False
         self.single = False
+        self.data_files = 1  # that share the privacy budget (--guarantee-anonymity)
+        self.started = time.time() if opts.guarantee_anonymity else None  # (when it ended may depend on the data)
 
     # -- taking the input apart and building the output, all in memory -----
 
@@ -1203,12 +1206,23 @@ class _Run:
 
     def _streams(self, fmt: str | None) -> bool:
         """Whether a data file of this format is taken through as a stream (rows cannot be shuffled that way)."""
-        return fmt in STREAMED and not self.opts.shuffle_rows
+        return fmt in STREAMED and (self.opts.guarantee_anonymity or not self.opts.shuffle_rows)
+
+    def _within_budget(self, label: str) -> None:
+        """Before a data file is looked at: is there anything left of the epsilon shared by all of them?"""
+        if self.opts.guarantee_anonymity and len(self.files) >= self.data_files:
+            raise ValueError(f"{label}: there are more data files now than when they were counted; run it again")
 
     def _stream(self, source: Source, sink: Sink, fmt: str, base: str, label: str, dst: Loc) -> bool:
         """Anonymize one data file from ``source`` into ``sink``, verifying what is written. True if it passed."""
         source.check_keys(self.crypto)
-        report, digest = pipeline.anonymize(source, sink.write, fmt, base, label, self.opts, self.delimiter)
+        self._within_budget(label)
+        if self.opts.guarantee_anonymity:
+            report, digest = pipeline.synthesize(
+                source, sink.write, fmt, base, label, self.opts, self.delimiter, self.data_files
+            )
+        else:
+            report, digest = pipeline.anonymize(source, sink.write, fmt, base, label, self.opts, self.delimiter)
         _put(self.files, label, report)
         self.failures += not report["passed"]
         if not report["passed"]:
@@ -1230,10 +1244,25 @@ class _Run:
             return out
         ds = loads(data, fmt, self.delimiter, name=base, label=label)
         opts = dataclasses.replace(self.opts, int_limits=ds.meta.get("int_limits", {}))
-        records, plans, order = anonymize(ds.records, opts)
-        out = dumps(ds, records, selector(opts.drop))
-        # Verified here, from the bytes that would be written, before any of them can reach the disk.
-        report = check_data(ds, out, plans, opts, order, label=label)
+        dropped, order = selector(opts.drop), None
+        if opts.guarantee_anonymity:
+            if ds.meta.get("top") == "single":
+                raise ValueError(f"{label}: holds a single record, and no single record can be made up anonymously")
+            self._within_budget(label)
+            schema = ds.meta.get("schema")
+            records, report = guarantee.synthesize(ds.records, opts, self.data_files, schema, guarantee.JSON)
+            if schema is not None:
+                ds = dataclasses.replace(ds, meta={**ds.meta, "schema": guarantee.bare_schema(schema, dropped)})
+            out = dumps(ds, records, dropped)
+            written = loads(out, fmt, label=f"{label} (anonymized)").records
+            if not guarantee.same(written, records):
+                report["issues"].append("what was written is not what was made up")
+                report["passed"] = False
+        else:
+            records, plans, order = anonymize(ds.records, opts)
+            out = dumps(ds, records, dropped)
+            # Verified here, from the bytes that would be written, before any of them can reach the disk.
+            report = check_data(ds, out, plans, opts, order, label=label)
         _put(self.files, label, report)
         self.failures += not report["passed"]
         self.shuffled = self.shuffled or order is not None
@@ -1245,7 +1274,10 @@ class _Run:
             raise ValueError(f"{label}: archives are nested more than {MAX_DEPTH} deep")
         out: list[Member] = []
         names: dict[str, tuple[str, bool]] = {}
-        for m in read_archive(kind, data, self.budget, label, lambda n: self.skip(src + (n,))):
+        members = read_archive(kind, data, self.budget, label, lambda n: self.skip(src + (n,)))
+        if self.opts.guarantee_anonymity:  # the order may depend on the data: the largest first, say
+            members.sort(key=lambda m: m.name)
+        for m in members:
             here = src + (m.name,)
             if m.skipped:
                 self.skipped.append(show(here))
@@ -1257,8 +1289,9 @@ class _Run:
             else:
                 out_name, blob = self._member(m.name, m.data, src, dst, depth + 1, secret)
                 self._claim(names, out_name, show(here))
-                out.append(dataclasses.replace(m, name=out_name, data=blob))
-        return write_archive(kind, out)
+                method = zipfile.ZIP_DEFLATED if self.opts.guarantee_anonymity else m.method  # (it may depend on the data)
+                out.append(dataclasses.replace(m, name=out_name, data=blob, method=method))
+        return write_archive(kind, out, self.started)
 
     @staticmethod
     def _claim(names: dict[str, tuple[str, bool]], out_name: str, source: str, is_dir: bool = False) -> None:
@@ -1491,8 +1524,31 @@ class _Run:
                 shutil.rmtree(tmp)
 
     def report(self) -> dict:
-        rep = _report(self.single, self.files, self.issues, self.copied, self.skipped, self.exposed)
+        files, skipped = self.files, self.skipped
+        if self.opts.guarantee_anonymity:  # by name, not as they were found
+            files, skipped = dict(sorted(files.items())), sorted(skipped)
+        rep = _report(self.single, files, self.issues, self.copied, skipped, self.exposed)
+        if self.opts.guarantee_anonymity and "guarantee" not in rep:  # of all the files together
+            rep["guarantee"] = guarantee.describe(self.opts, self.data_files)
         return {**rep, "rows_shuffled": self.shuffled}
+
+
+def _count_data_files(src: Path, access: Access, fmt: str | None) -> int:
+    """How many data files a directory or archive holds."""
+    base, _, implied = peel(src.name)
+    if not src.is_dir() and kind_of(base, implied, fmt) not in ("zip", "tar"):
+        return 1
+    skip = matcher(access.skip)
+    crypto = Crypto(dataclasses.replace(access, encrypt_passphrase=None, encrypt_key=None))
+    try:
+        found = tree_leaves(
+            src, opener=crypto.read, limit=access.max_bytes, fmt=fmt,
+            classify=lambda loc: "skip" if skip(loc) else None,
+            streams=Streams(crypto.read_stream, access.max_stream_bytes, access.max_bytes),
+        )  # fmt: skip
+        return max(1, sum(1 for leaf in found if leaf.fmt is not None))
+    finally:
+        crypto.close()
 
 
 def anonymize_path(
@@ -1509,8 +1565,16 @@ def anonymize_path(
     nothing is left behind.
     """
     src, dst = Path(src), Path(dst)
-    run = _Run(opts, access or Access(), delimiter)
+    guarantee.check_options(opts)
+    access = access or Access()
+    if opts.guarantee_anonymity and access.copy:
+        raise ValueError(
+            "--copy cannot be combined with --guarantee-anonymity: a copied file is the source's own; --skip it"
+        )
+    run = _Run(opts, access, delimiter)
     try:
+        if opts.guarantee_anonymity:
+            run.data_files = _count_data_files(src, access, fmt)
         if src.is_dir():
             run.directory(src, dst)
         else:
@@ -1539,6 +1603,12 @@ def verify_paths(
     ``anonymize`` gives it with these options (without ``.gpg`` unless an output
     key or passphrase is named).
     """
+    if opts.guarantee_anonymity:
+        raise ValueError(
+            "output made with --guarantee-anonymity cannot be verified against its original: no record of the one "
+            "belongs to a record of the other, and the guarantee lies in how the output was made, which the two "
+            "files do not show. What can be checked was checked when it was written"
+        )
     access = access or Access()
     copy, skip = matcher(access.copy), matcher(access.skip)
     crypto = Crypto(access)

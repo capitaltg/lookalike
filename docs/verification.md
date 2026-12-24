@@ -145,6 +145,16 @@ A later `verify` does not know the order. Run it with `--unordered`; it then
 compares each column's totals (counts, frequencies, blanks, reuse) but cannot
 confirm that every individual cell changed. The summary says so.
 
+## Output with `--guarantee-anonymity`
+
+[Such output](anonymity-guarantee.md) is made up, not mapped row by row, so
+comparing it with the original cannot confirm it, and `verify` with this option
+says so instead of checking. The run itself checks that the file on disk holds
+exactly the records that were made up.
+In its report, `columns` has `type`, `cells`, `nulls` and `distinct_out` of the
+output only, `type_from_name` is `true` where the type was taken from the
+column's name, and `guarantee` states ε, what it protects, and the noise used.
+
 ## What verification does not tell you
 
 A pass means no value survived and the structure matches. It does not mean

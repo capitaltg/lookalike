@@ -47,6 +47,11 @@ class Options:
     seed: int | None = None
     preserve_order: bool = False
     shuffle_rows: bool = False
+    # Make the output up from noisy totals instead of replacing values (``lookalike.guarantee``).
+    guarantee_anonymity: bool = False
+    epsilon: float | None = None  # privacy budget: how much the output may depend on one record or person (None: 1)
+    person: str | None = None  # the column that tells people apart; None: each record is protected on its own
+    records_per_person: int | None = None  # how many records of each person are used (None: 10)
     # Storage bounds of integer columns (path -> (min, max)), e.g. Parquet int8.
     int_limits: dict[str, tuple[int, int]] = field(default_factory=dict)
 
@@ -1052,6 +1057,8 @@ def anonymize(records: list, opts: Options) -> tuple[list, dict[str, ColumnPlan]
     ``row order`` is ``None`` unless ``opts.shuffle_rows``; then output row
     ``i`` corresponds to input row ``order[i]``.
     """
+    if opts.guarantee_anonymity:  # (must not be mistaken for output that has the guarantee)
+        raise ValueError("this function replaces values one by one; with guarantee_anonymity use lookalike.synthesize")
     cols = collect(records, opts)
     plans = make_plans(records, opts, cols)
     mapper = Mapper(opts, cols, plans)
