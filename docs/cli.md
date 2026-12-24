@@ -154,6 +154,11 @@ Notes on writing the file by hand:
 `lookalike.toml` next to your data can be committed with a project so everyone
 uses the same options.
 
+A `lookalike.toml` that is only found in the current directory (number 3) may
+have come with somebody else's data, so it cannot run commands: a `cmd:`
+reference in it is refused where it would be used. If you trust the file, name
+it: `--config lookalike.toml`. Your own file (number 4) needs no naming.
+
 **Adding flags to a profile.** Flags on the command line go on top of the
 profile:
 

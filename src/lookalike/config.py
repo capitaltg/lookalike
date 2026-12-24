@@ -63,6 +63,12 @@ def find(explicit: str | None = None, for_write: bool = False) -> Path | None:
     return user if for_write or user.is_file() else None
 
 
+def unnamed(path: Path, explicit: str | None = None) -> bool:
+    """Whether ``path``, the config file ``find`` chose, is the ./lookalike.toml of the current
+    directory and nobody named it: it may have come with the data."""
+    return path == Path(LOCAL_NAME) and not (explicit or os.environ.get(ENV_VAR))
+
+
 def _parse(text: str, path: Path) -> dict[str, dict]:
     try:
         data = tomllib.loads(text)
@@ -100,7 +106,8 @@ def load_all(path: Path) -> dict[str, dict]:
     return _parse(path.read_text(encoding="utf-8"), path)
 
 
-def load_profile(name: str, explicit: str | None = None) -> dict:
+def load_profile(name: str, explicit: str | None = None) -> tuple[Path, dict]:
+    """The profile, and the config file it was read from."""
     path = find(explicit)
     if path is None:
         raise ValueError(
@@ -111,7 +118,7 @@ def load_profile(name: str, explicit: str | None = None) -> dict:
     if name not in profiles:
         have = ", ".join(profiles) or "none"
         raise ValueError(f"{path}: no profile [{name}] (profiles: {have})")
-    return profiles[name]
+    return path, profiles[name]
 
 
 def _s(v: str) -> str:

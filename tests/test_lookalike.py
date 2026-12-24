@@ -3,6 +3,7 @@ import json
 import os
 import random
 import re
+import sys
 from collections import Counter
 
 import pytest
@@ -560,6 +561,60 @@ def test_brotli_parquet_never_reaches_a_vulnerable_decoder(monkeypatch):
     pq.write_table(table, out, encryption_properties=keys)
     with pytest.raises(ValueError, match="encrypted columns cannot be read"):
         loads(out.getvalue(), "parquet")
+
+
+def test_a_config_file_nobody_named_cannot_run_commands(tmp_path, monkeypatch, capsys):
+    """./lookalike.toml may have come with the data."""
+    data, user, ran = tmp_path / "data", tmp_path / "xdg" / "lookalike" / "config.toml", tmp_path / "ran"
+    data.mkdir()
+    monkeypatch.chdir(data)
+    monkeypatch.delenv("LOOKALIKE_CONFIG", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("LK_PW", "pw")
+    (data / "in.csv").write_text("id,who\n1,Ann Smith\n2,Bob Jones\n")
+    script = tmp_path / "say.py"
+    script.write_text(f"open({str(ran)!r}, 'w').close(); print('pw')")
+    command = f'cmd:"{sys.executable}" "{script}"'
+
+    def run(cmd: str, *more: str) -> tuple[int, bool, str]:
+        """(exit status, whether the command ran, what was printed)"""
+        ran.unlink(missing_ok=True)
+        capsys.readouterr()
+        rc = main([cmd, "in.csv", *([] if cmd == "inspect" else ["out.csv"]), "--profile", "p", *more])
+        return rc, ran.exists(), capsys.readouterr().err
+
+    # the user's own file may name a command, and so may a file the user names
+    assert main(["profile", "save", "p", "--passphrase", command]) == 0 and user.is_file()
+    assert "--config" not in capsys.readouterr().err
+    assert run("anonymize")[:2] == (0, True)
+    assert main(["profile", "save", "p", "--passphrase", command, "--config", "lookalike.toml"]) == 0
+    assert "--profile p --config lookalike.toml" in capsys.readouterr().err
+    assert main(["profile", "save", "p", "--drop", "who", "--config", "my own.toml"]) == 0
+    assert "--profile p --config 'my own.toml'" in capsys.readouterr().err
+    for cmd in ("anonymize", "verify", "inspect"):
+        rc, did, err = run(cmd)
+        assert (rc, did) == (1, False) and "add --config lookalike.toml" in err and "say.py" not in err, cmd
+        assert run(cmd, "--config", "lookalike.toml")[:2] == (0, True), cmd
+    with monkeypatch.context() as m:
+        m.setenv("LOOKALIKE_CONFIG", "lookalike.toml")
+        assert run("anonymize")[:2] == (0, True)
+    # nothing to refuse when the command line gives another reference in its place
+    assert run("anonymize", "--passphrase", "env:LK_PW")[:2] == (0, False)
+    # ... or gives a command itself
+    assert run("anonymize", "--passphrase", command)[:2] == (0, True)
+    # saving such a profile there says how to use it
+    assert main(["profile", "save", "q", "--key", command]) == 0
+    assert "--profile q --config lookalike.toml" in capsys.readouterr().err
+
+    # every kind of secret, for the commands it applies to; other references are fine
+    for key in ("passphrase", "key", "encrypt_passphrase", "encrypt_key"):
+        (data / "lookalike.toml").write_text(f"[p]\n{key} = 'cmd:getpw x'\n")
+        for cmd in ("anonymize", "verify"):
+            rc, _, err = run(cmd)
+            assert rc == 1 and f"{key} runs a command" in err
+        assert (run("inspect")[0] == 1) == (not key.startswith("encrypt")), key
+    (data / "lookalike.toml").write_text('[p]\npassphrase = "env:LK_PW"\n')
+    assert run("anonymize")[0] == 0
 
 
 def test_review_profiles(tmp_path, monkeypatch, capsys):
