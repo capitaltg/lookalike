@@ -12,14 +12,21 @@ dependencies = ["faker>=20", "tomli>=2; python_version < '3.11'"]
 Repository = "https://github.com/capitaltg/lookalike"
 
 [project.optional-dependencies]
-parquet = ["pyarrow>=14"]
-aws = ["boto3>=1.26"]
+# The floors keep out versions with known vulnerabilities. pyarrow before 26.0.1 bundles a Brotli
+# decoder with CVE-2026-111497; no fixed one runs on Python 3.10, where io.py refuses Brotli instead.
+# boto3 before 1.34.63 does not allow a urllib3 that is still maintained.
+parquet = ["pyarrow>=26.0.1; python_version >= '3.11'", "pyarrow>=23.0.1; python_version < '3.11'"]
+aws = ["boto3>=1.34.63"]
 
 [project.scripts]
 lookalike = "lookalike.cli:main"
 
 [dependency-groups]
-dev = ["pytest>=8", "pyarrow>=14"]
+dev = [
+    "pytest>=9.0.3",
+    "pyarrow>=26.0.1; python_version >= '3.11'",
+    "pyarrow>=23.0.1; python_version < '3.11'",
+]
 
 [build-system]
 requires = ["hatchling>=1.27", "hatch-fancy-pypi-readme>=23.2"]

@@ -15,6 +15,7 @@ import csv
 import io
 import itertools
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator
@@ -96,6 +97,27 @@ def _pyarrow():
     except ImportError as e:  # pragma: no cover
         raise RuntimeError("Parquet support needs pyarrow: pip install 'lookalike[parquet]'") from e
     return pyarrow, pq
+
+
+BROTLI_FIXED = (26, 0, 1)  # pyarrow before this comes with a Brotli decoder that has CVE-2026-111497
+
+
+def _refuse_brotli(pa, pq, data: bytes, name: str) -> None:
+    """Stop before a vulnerable decoder sees the data: a crafted file could run code through it."""
+    version = pa.__version__
+    if re.fullmatch(r"\d+(\.\d+)*", version) and tuple(map(int, version.split("."))) >= BROTLI_FIXED:
+        return  # (a development version may be from before the fix, whatever its number)
+    meta = pq.read_metadata(pa.BufferReader(data))  # the footer, which is not compressed
+    if int.from_bytes(data[-8:-4], "little") != meta.serialized_size:
+        # A signature follows the footer: columns are encrypted. Asking pyarrow about such a column
+        # does not raise, it ends the whole process.
+        raise ValueError(f"{name}: a Parquet file with encrypted columns cannot be read")
+    groups = (meta.row_group(i) for i in range(meta.num_row_groups))
+    if any(g.column(i).compression == "BROTLI" for g in groups for i in range(g.num_columns)):
+        raise ValueError(
+            f"{name}: is compressed with Brotli, which pyarrow {version} cannot read safely "
+            "(CVE-2026-111497); use pyarrow 26.0.1 or newer, which needs Python 3.11 or newer"
+        )
 
 
 def _text(data: bytes, name: str) -> str:
@@ -346,6 +368,7 @@ def loads(
         return Dataset(fmt, [rec for recs in JsonlReader(io.BytesIO(data), label=name).chunks() for rec in recs])
     pa, pq = _pyarrow()
     try:
+        _refuse_brotli(pa, pq, data, name)
         table = pq.read_table(pa.BufferReader(data))
     except pa.ArrowException as e:
         raise ValueError(f"{name}: not a readable Parquet file: {e}") from None

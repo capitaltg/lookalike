@@ -510,6 +510,58 @@ def test_profiles(tmp_path, monkeypatch, capsys):
     assert b.read_text() == "[p\n"
 
 
+def test_brotli_parquet_never_reaches_a_vulnerable_decoder(monkeypatch):
+    import base64
+    import io
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import pyarrow.parquet.encryption as pe
+
+    from lookalike.io import loads
+
+    table, rows = pa.table({"a": [1, 2], "b": ["x", "y"]}), [{"a": 1, "b": "x"}, {"a": 2, "b": "y"}]
+
+    def parquet(**how) -> bytes:
+        out = io.BytesIO()
+        pq.write_table(table, out, **how)
+        return out.getvalue()
+
+    snappy, brotli = parquet(), parquet(compression={"a": "SNAPPY", "b": "BROTLI"})
+    decoded = []
+    monkeypatch.setattr(pq, "read_table", lambda *a, real=pq.read_table: decoded.append(1) or real(*a))
+    for version, safe in {
+        "26.0.1": True, "26.1.0": True, "27.0.0": True,
+        "23.0.1": False, "25.0.1": False, "26.0.0": False, "26.0.1.dev0": False, "26.0.1rc1": False, "27.0.0.dev12": False,
+    }.items():  # fmt: skip
+        monkeypatch.setattr(pa, "__version__", version)
+        assert loads(snappy, "parquet").records == rows
+        decoded.clear()
+        if safe:
+            assert loads(brotli, "parquet").records == rows and decoded
+        else:
+            with pytest.raises(ValueError, match="x.parquet: is compressed with Brotli.*CVE-2026-111497"):
+                loads(brotli, "parquet", name="x.parquet")
+            assert not decoded, version
+    with pytest.raises(ValueError, match="not a readable Parquet file"):
+        loads(b"PAR1 not really PAR1", "parquet")
+
+    # with encrypted columns: an error, where pyarrow would end the process when asked about them
+    class Kms(pe.KmsClient):
+        def __init__(self, _):
+            super().__init__()
+
+        def wrap_key(self, key, _):
+            return base64.b64encode(key)
+
+    out = io.BytesIO()
+    how = pe.EncryptionConfiguration(footer_key="f", column_keys={"c": ["b"]}, plaintext_footer=True)
+    keys = pe.CryptoFactory(Kms).file_encryption_properties(pe.KmsConnectionConfig(), how)
+    pq.write_table(table, out, encryption_properties=keys)
+    with pytest.raises(ValueError, match="encrypted columns cannot be read"):
+        loads(out.getvalue(), "parquet")
+
+
 def test_review_profiles(tmp_path, monkeypatch, capsys):
     from lookalike import config
 
