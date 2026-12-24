@@ -30,6 +30,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .programs import which
+
 MIN_VERSION = (2, 2, 0)
 CHUNK = 1 << 20
 GRACE = 10  # seconds a pipe may stay open after gpg has exited (a helper it started can hold it)
@@ -120,7 +122,7 @@ def path_for(exe: str, p: object) -> str:
     s = str(p)
     if not _wants_posix_paths(exe):
         return s
-    if cyg := shutil.which("cygpath", path=os.path.dirname(exe)):
+    if cyg := which("cygpath", path=os.path.dirname(exe)):
         try:
             r = subprocess.run([cyg, "-u", s], capture_output=True, text=True, timeout=30)
             if r.returncode == 0 and r.stdout.strip():
@@ -133,7 +135,7 @@ def path_for(exe: str, p: object) -> str:
 
 
 def _gpgconf(exe: str) -> str | None:
-    return shutil.which("gpgconf", path=os.path.dirname(exe)) or shutil.which("gpgconf")
+    return which("gpgconf", path=os.path.dirname(exe)) or which("gpgconf")
 
 
 def launch_agent(exe: str, home: object = None) -> None:
@@ -153,7 +155,7 @@ def launch_agent(exe: str, home: object = None) -> None:
 
 class Gpg:
     def __init__(self) -> None:
-        exe = shutil.which("gpg") or shutil.which("gpg2")
+        exe = which("gpg") or which("gpg2")
         if not exe:
             raise GpgError(
                 "encrypted files need GnuPG, and no gpg program was found on the PATH "

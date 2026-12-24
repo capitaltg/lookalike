@@ -595,6 +595,58 @@ def test_aws_and_conjur_command_line_tools(tmp_path, monkeypatch):
             secretref.resolve(ref, "--key")
 
 
+def test_a_program_in_the_current_directory_is_not_run(tmp_path, monkeypatch):
+    """Windows looks there first, and that is often the folder the data came in."""
+    from lookalike import programs
+    from lookalike.gpg import Gpg, GpgError, _gpgconf
+
+    data, bin_dir = tmp_path / "data", tmp_path / "bin"
+    data.mkdir()
+    bin_dir.mkdir()
+    monkeypatch.chdir(data)
+    monkeypatch.setattr(programs, "WINDOWS", True)  # on Windows itself this is the real thing
+    monkeypatch.setenv("PATHEXT", ".com;.exe;.bat;.cmd")
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", str(bin_dir)]))
+    monkeypatch.setitem(sys.modules, "boto3", None)
+    for var in ("CONJUR_APPLIANCE_URL", "CONJUR_ACCOUNT"):
+        monkeypatch.delenv(var, raising=False)
+    for planted in ("gpg.exe", "gpg2.exe", "gpgconf.exe", "aws.cmd", "conjur.exe", "getpw.exe", "getpw.cmd"):
+        (data / planted).write_bytes(b"planted")
+        (data / planted).chmod(0o755)
+
+    with pytest.raises(GpgError, match="no gpg program was found on the PATH"):
+        Gpg()
+    assert _gpgconf(str(bin_dir / "gpg.exe")) is None
+    for ref, why in {"aws-sm:x": "needs either", "conjur:x": "needs either", "cmd:getpw x": "command not found"}.items():
+        with pytest.raises(secretref.SecretError, match=why):
+            secretref.resolve(ref, "--key")
+
+    # the ones on the PATH are found, with or without their ending; a name that has one is taken as it is
+    first = tmp_path / "first"
+    first.mkdir()
+    (first / "gpg.exe.cmd").write_bytes(b"")
+    (bin_dir / "gpg.exe").write_bytes(b"")
+    monkeypatch.setenv("PATH", os.pathsep.join(["", ".", f'"{first}"', f'"{bin_dir}"']))
+    for name in ("gpg", "gpg.exe"):
+        assert programs.which(name) == os.path.join(str(bin_dir), "gpg.exe")
+    assert programs.which("gpg.exe.cmd") == os.path.join(str(first), "gpg.exe.cmd")
+    getpw = bin_dir / ("getpw.cmd" if os.name == "nt" else "getpw.exe")
+    getpw.write_text("@echo from the PATH\n" if os.name == "nt" else "#!/bin/sh\necho from the PATH\n")
+    getpw.chmod(0o755)
+    assert secretref.passphrase("cmd:getpw", "--passphrase") == b"from the PATH"
+
+    # a name from a profile must not reach the interpreter Windows runs a batch file with
+    for tool in ("aws", "conjur"):
+        (bin_dir / f"{tool}.cmd").write_text("@exit 3\n" if os.name == "nt" else "#!/bin/sh\nexit 3\n")
+        (bin_dir / f"{tool}.cmd").chmod(0o755)
+    for scheme in ("aws-sm", "conjur"):
+        for name in ("x&calc", "%PATH%", 'x"y', "x|y"):
+            with pytest.raises(secretref.SecretError, match="is a batch file here"):
+                secretref.resolve(f"{scheme}:{name}", "--key")
+        with pytest.raises(secretref.SecretError, match="failed with exit status 3"):
+            secretref.resolve(f"{scheme}:team/gpg (prod)", "--key")
+
+
 class _Conjur(BaseHTTPRequestHandler):
     seen: list = []
 
