@@ -107,6 +107,19 @@ data could recognise rows by their pattern. Drop columns you do not need, and
 read [what is and is not guaranteed](docs/privacy.md) before publishing
 anything.
 
+For output with a mathematical guarantee of anonymity, turn on
+`--guarantee-anonymity`:
+
+```
+lookalike anonymize orders.csv safe.csv --guarantee-anonymity --person customer_id
+```
+
+The output is then made up from noisy totals and is differentially private: how
+much it can depend on any one person has a fixed limit, which you choose, and
+which holds whatever else someone knows. In exchange, frequencies are
+approximate, relations between columns are lost, and it needs thousands of
+records to be useful. See [Guaranteed anonymity](docs/anonymity-guarantee.md).
+
 ## Documentation
 
 | Guide | What it covers |
@@ -115,6 +128,7 @@ anything.
 | [Command reference](docs/cli.md) | Every command and option, selecting columns, exit codes |
 | [Column types](docs/column-types.md) | How types are detected and what each fake looks like |
 | [Privacy guarantees](docs/privacy.md) | What is protected, what stays visible, known limits |
+| [Guaranteed anonymity](docs/anonymity-guarantee.md) | `--guarantee-anonymity`: differentially private output, what it costs, how to choose the settings |
 | [Verification](docs/verification.md) | The checks that run and the fields of the report |
 | [File formats](docs/formats.md) | CSV, JSON, JSON Lines and Parquet specifics |
 | [Large files](docs/large-files.md) | Files of 50 GB and more: memory, time and disk use |

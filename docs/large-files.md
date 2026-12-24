@@ -75,11 +75,13 @@ memory, because a kept column is still verified.)
 different values per column (marked `~` for large columns), which shows
 what to expect before a long run.
 
-Two options hold more than this:
+Three options hold more than this:
 
 - `--preserve-order` needs all values of a numeric or date column at once,
   so such a column is held one entry per value whatever its size.
 - `--shuffle-rows` loads the whole file.
+- `--guarantee-anonymity` reads the file once, as a stream, but holds every
+  different value of every column and then the whole output.
 
 ## Time
 

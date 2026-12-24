@@ -70,6 +70,32 @@ def _sniff(name: str, text: str, complete: bool) -> str | None:
     return best
 
 
+def _header_delimiter(line: str, name: str, given: str | None) -> str:
+    """The delimiter of a CSV file, told from its first line and nothing else.
+
+    That line must hold the whole header. Read with the wrong delimiter, a quote in it can seem to
+    open a cell that goes on in the lines below, and data would be taken for column names; and what
+    is one record would be read as many.
+    """
+    if not given and Path(name).suffix.lower() in (".tsv", ".tab"):
+        given = "\t"
+    whole, fit = {}, []
+    for d in (given,) if given else (",", "\t", ";", "|"):
+        r = csv.reader([line, "\n"], delimiter=d)
+        if len(next(r, [])) > 1:
+            fit.append(d)
+        whole[d] = r.line_num < 2  # the first record ends where the line does
+    if len(fit) > 1:
+        raise ValueError("the first line can be read with more than one delimiter; name the right one with --delimiter")
+    delimiter = given or (fit[0] if fit else ",")
+    if not whole[delimiter] and line.strip():
+        raise ValueError(
+            "the header must be on the first line, whole, for the output not to depend on what follows it; "
+            "take line breaks out of the column names, or name the delimiter with --delimiter"
+        )
+    return delimiter
+
+
 def _unique_names(header: list[str]) -> list[str]:
     seen: dict[str, int] = {}
     taken = set(header)
@@ -159,6 +185,8 @@ class CsvReader:
     ``.tsv`` means tabs. ``label`` is what error messages call the file.
     ``names`` overrides the internal column names (used when re-reading an
     output whose duplicate or blank headers were partly dropped).
+    ``header_only``: what the columns are must depend on the first line alone, and what
+    is a record on nothing but itself (so a stray quote is an error).
     """
 
     fmt = "csv"
@@ -171,11 +199,12 @@ class CsvReader:
         names: list[str] | None = None,
         label: str | None = None,
         chunk_rows: int | None = None,
+        header_only: bool = False,
     ):
         self.label = label or name
-        if not delimiter:
-            stream, delimiter = self._find_delimiter(stream, name)
-        self._reader = csv.reader(_lines(stream, self.label, ""), delimiter=delimiter)
+        if header_only or not delimiter:
+            stream, delimiter = self._find_delimiter(stream, name, delimiter, header_only)
+        self._reader = csv.reader(_lines(stream, self.label, ""), delimiter=delimiter, strict=header_only)
         self._row = 1
         header = self._next()
         if header is None:
@@ -189,7 +218,7 @@ class CsvReader:
         self.names: list[str] = names
         self.chunk_rows = chunk_rows or max(1, CHUNK_CELLS // max(1, len(names)))
 
-    def _find_delimiter(self, stream, name: str):
+    def _find_delimiter(self, stream, name: str, given: str | None, header_only: bool):
         """Read just enough of the start of the file to tell the delimiter."""
         got, size, decoder = b"", SNIFF, None
         while True:
@@ -202,8 +231,13 @@ class CsvReader:
             except UnicodeDecodeError as e:
                 raise ValueError(f"{self.label}: not valid UTF-8 text ({e.reason} at byte {e.start})") from None
             try:
-                found = _sniff(name, text, complete)
-            except csv.Error as e:  # the message quotes no data
+                if header_only:
+                    line = io.StringIO(text, newline="").readline()
+                    whole = complete or line.endswith(("\n", "\r"))
+                    found = _header_delimiter(line, name, given) if whole else None
+                else:
+                    found = _sniff(name, text, complete)
+            except (csv.Error, ValueError) as e:  # the message quotes no data
                 raise ValueError(f"{self.label}: {e}") from None
             if found is not None:
                 return io.BufferedReader(_Chained(got, stream), 1 << 18), found

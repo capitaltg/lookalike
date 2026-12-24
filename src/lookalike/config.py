@@ -32,10 +32,11 @@ LOCAL_NAME = "lookalike.toml"
 ENV_VAR = "LOOKALIKE_CONFIG"
 
 LIST_KEYS = ("keep", "drop", "null_values", "copy", "skip")
-BOOL_KEYS = ("no_null_tokens", "preserve_order", "shuffle_rows")
+BOOL_KEYS = ("no_null_tokens", "preserve_order", "shuffle_rows", "guarantee_anonymity")
+NUMBER_KEYS = ("epsilon", "records_per_person")
 SECRET_KEYS = ("passphrase", "key", "encrypt_passphrase", "encrypt_key")
-STR_KEYS = ("format", "delimiter", "locale") + SECRET_KEYS
-KEYS = LIST_KEYS + BOOL_KEYS + STR_KEYS + ("types",)
+STR_KEYS = ("format", "delimiter", "locale", "person") + SECRET_KEYS
+KEYS = LIST_KEYS + BOOL_KEYS + NUMBER_KEYS + STR_KEYS + ("types",)
 
 _NAME = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -84,6 +85,10 @@ def _validate(prof: dict, where: str) -> None:
             want = "a list of strings"
         elif k in BOOL_KEYS:
             ok, want = isinstance(v, bool), "true or false"
+        elif k in NUMBER_KEYS:
+            whole = k == "records_per_person"
+            ok = isinstance(v, int if whole else (int, float)) and not isinstance(v, bool)
+            want = "a whole number" if whole else "a number"
         elif k in SECRET_KEYS:
             ok = secretref.valid(v)
             want = "a reference to the secret (env:VAR, file:PATH, cmd:COMMAND, aws-sm:NAME or conjur:ID), not the secret"
@@ -135,6 +140,8 @@ def render(name: str, prof: dict) -> str:
         v = prof[k]
         if isinstance(v, bool):
             lines.append(f"{k} = {'true' if v else 'false'}")
+        elif isinstance(v, (int, float)):
+            lines.append(f"{k} = {v!r}")
         elif isinstance(v, list):
             lines.append(f"{k} = [{', '.join(_s(x) for x in v)}]")
         else:

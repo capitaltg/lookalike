@@ -181,11 +181,12 @@ def _date_format(sample: list[str]) -> tuple[str, str] | None:
     return None
 
 
-def infer(path: str, sample: Iterable[str], complete: bool = True) -> tuple[str, str | None]:
+def infer(path: str, sample: Iterable[str], complete: bool = True, dates: bool = True) -> tuple[str, str | None]:
     """Infer ``(type, format)`` for a column.
 
     ``sample`` holds string forms of distinct non-null values; ``complete`` says
-    whether it covers every distinct value of the column.
+    whether it covers every distinct value of the column. ``dates=False`` skips
+    the slow search for a date format, for a caller who knows there is none.
     """
     s = list(sample)
     if not s:
@@ -211,7 +212,7 @@ def infer(path: str, sample: Iterable[str], complete: bool = True) -> tuple[str,
         return "float", None
     if most(s, lambda x: parse_iso(x) is not None):
         return "datetime", "iso"
-    found = _date_format(s)
+    found = _date_format(s) if dates else None
     if found:
         return found
     if most(s, _PHONE.fullmatch):

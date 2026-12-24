@@ -19,12 +19,13 @@ from __future__ import annotations
 import functools
 import gc
 import io
+import itertools
 import os
 import threading
 from collections import deque
 from typing import Callable
 
-from . import core
+from . import core, guarantee
 from .core import Collector, Mapper, Options, make_plans, null_test, selector
 from .io import reader, writer
 from .streams import CHUNK, Pull
@@ -158,6 +159,8 @@ def anonymize(
     verified). ``write`` receives the output before the verdict on it is in:
     the caller must not let it be seen unless the report passes.
     """
+    if opts.guarantee_anonymity:  # (must not be mistaken for output that has the guarantee)
+        raise ValueError("this function replaces values one by one; with guarantee_anonymity use pipeline.synthesize")
     cols, meta, digest = collect(src, fmt, name, label, delimiter, opts)
     plans = make_plans([], opts, cols)
     mapper = Mapper(opts, cols, plans)
@@ -201,6 +204,74 @@ def anonymize(
         if f.digest() != digest:
             raise ValueError(CHANGED.format(label))
     return verifier.report(), pull.hash.hexdigest()
+
+
+@_steady
+def synthesize(
+    src,
+    write: Callable[[bytes], None],
+    fmt: str,
+    name: str,
+    label: str,
+    opts: Options,
+    delimiter: str | None = None,
+    files: int = 1,
+) -> tuple[dict, str]:
+    """``anonymize`` with a guarantee of anonymity (``lookalike.guarantee``): the file behind ``src`` is
+    read once, to be counted, and the output is made up from the noisy counts.
+
+    The bytes written are parsed again and must hold exactly the records that were made up. They are
+    not compared with the source: rejecting an output for what the source holds would tell of it.
+    """
+    guarantee.check_options(opts)
+    tally = guarantee.Tally(opts, among=guarantee.JSON)
+    with src.open() as f:
+        r = reader(fmt, f.stream, name=name, delimiter=delimiter, label=label, header_only=True)
+        meta, names = r.meta, r.meta.get("names", [])
+        if fmt == "csv":
+            tally.rows(names, [])
+        for chunk in r.chunks():
+            tally.rows(names, chunk) if fmt == "csv" else tally.trees(chunk)
+        f.finish()
+    release = guarantee.measure(tally, opts, files)
+    del tally
+    columns = guarantee.draw(release, opts)
+    dropped = selector(opts.drop)
+    kept = [n for n in names if not dropped(n)]
+    w = writer(fmt, meta, dropped)
+    made = iter(guarantee.as_rows(columns, release.records) if fmt == "csv" else guarantee.as_trees(release, columns))
+    waiting: deque = deque()
+
+    def produce():
+        head = w.header()
+        write(head)
+        yield head
+        while chunk := list(itertools.islice(made, r.chunk_rows)):
+            data = w.rows(chunk)
+            waiting.extend(chunk)
+            write(data)
+            yield data
+
+    pull = Pull(produce())
+    back = reader(
+        fmt, io.BufferedReader(pull, CHUNK), name=name, delimiter=meta.get("delimiter"), names=kept if fmt == "csv" else None,
+        label=f"{label} (anonymized)", chunk_rows=r.chunk_rows,
+    )  # fmt: skip
+    issues = _header_issues(fmt, meta, back.meta, dropped)
+    found = 0
+    for chunk in back.chunks():
+        for rec in chunk:
+            if not waiting or not guarantee.same(rec, waiting.popleft()):
+                issues.append(f"record {found}: what was written is not what was made up")
+                break
+            found += 1
+        if issues:
+            break
+    while pull.read(CHUNK):
+        pass
+    if not issues and found != release.records:
+        issues.append(f"{found} records were written instead of {release.records}")
+    return guarantee.report(release, columns, opts, files, issues), pull.hash.hexdigest()
 
 
 @_steady
